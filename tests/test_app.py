@@ -1,0 +1,534 @@
+import os
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QColor, QImage, QTextCursor
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from character_builder.app import MainWindow, SettingsDialog
+from character_builder.project import (
+    ProjectError, discover, discover_groups, read_birth_year, read_note, save_note,
+    split_note_metadata, write_birth_year,
+)
+from character_builder.style import STYLE
+
+APP = QApplication.instance() or QApplication([])
+APP.setStyle('Fusion')
+APP.setStyleSheet(STYLE)
+
+
+class ProjectFixture(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.folder = Path(self.temp.name)
+
+    def image(self, name='Alice.png'):
+        image = QImage(100, 140, QImage.Format.Format_RGB32)
+        image.fill(QColor('#a6b895'))
+        self.assertTrue(image.save(str(self.folder / name)))
+
+
+class ProjectTests(ProjectFixture):
+    def test_birth_year_preserves_other_front_matter_and_body(self):
+        metadata = '---\r\nname: Alice\r\n# Keep this\r\nbirth_year: 0098\r\ntags: [hero]\r\n---\r\n'
+        body = '# Alice\n\nHer story.\n'
+        self.assertEqual(split_note_metadata(metadata + body), (metadata, body))
+        self.assertEqual(read_birth_year(metadata), '0098')
+        self.assertEqual(write_birth_year(metadata, '0098'), metadata)
+        updated = write_birth_year(metadata, '120 BCE')
+        self.assertEqual(updated, metadata.replace('birth_year: 0098', 'birth_year: "120 BCE"'))
+        self.assertEqual(read_birth_year(updated), '120 BCE')
+        self.assertEqual(write_birth_year(updated, ''), metadata.replace('birth_year: 0098\r\n', ''))
+
+    def test_birth_year_text_round_trips_as_a_quoted_scalar(self):
+        for year in ('0098', '120 BCE', 'Unknown', 'a "quote" # comment', "a 'quote'", '雪'):
+            with self.subTest(year=year):
+                self.assertEqual(read_birth_year(write_birth_year('', year)), year)
+        text = '---\nAn unfinished Markdown rule\n'
+        self.assertEqual(split_note_metadata(text), ('', text))
+
+    def test_groups_are_direct_sorted_folders_without_creating_notes(self):
+        for name in ('Zoë', 'Nursery', 'Notes', '.hidden', 'Detroit'):
+            (self.folder / name).mkdir()
+        (self.folder / 'Nursery' / 'Nested').mkdir()
+        self.image()
+        groups = discover_groups(self.folder)
+        self.assertEqual([group.name for group in groups], ['Detroit', 'Nursery', 'Zoë'])
+        self.assertFalse((self.folder / 'Detroit' / 'Notes').exists())
+
+    def test_discovery_preserves_notes_and_creates_missing(self):
+        self.image('Zoë.png')
+        self.image('Alice.PNG')
+        notes = self.folder / 'Notes'
+        notes.mkdir()
+        (notes / 'Alice.md').write_text('# Existing\n\nNever replace me.', encoding='utf-8')
+        (self.folder / 'ignored.txt').write_text('not an image')
+        self.assertEqual([c.name for c in discover(self.folder)], ['Alice', 'Zoë'])
+        self.assertEqual((notes / 'Alice.md').read_text(), '# Existing\n\nNever replace me.')
+        self.assertEqual((notes / 'Zoë.md').read_bytes(), b'')
+        self.assertEqual((self.folder / 'ignored.txt').read_text(), 'not an image')
+
+    def test_empty_project_creates_notes_directory(self):
+        self.assertEqual(discover(self.folder), [])
+        self.assertTrue((self.folder / 'Notes').is_dir())
+
+    def test_same_stem_rejected_before_notes_created(self):
+        self.image('Alice.png')
+        self.image('Alice.jpg')
+        with self.assertRaises(ProjectError):
+            discover(self.folder)
+        self.assertFalse((self.folder / 'Notes').exists())
+
+    def test_atomic_unicode_save_and_conflict(self):
+        self.image()
+        note = discover(self.folder)[0].note
+        self.assertEqual(save_note(note, '# Alice\nこんにちは 🌿', b''), '# Alice\nこんにちは 🌿'.encode())
+        text, original = read_note(note)
+        self.assertIn('こんにちは', text)
+        note.write_text('Edited elsewhere', encoding='utf-8')
+        with self.assertRaises(ProjectError):
+            save_note(note, 'My draft', original)
+        self.assertEqual(note.read_text(), 'Edited elsewhere')
+
+    def test_deleted_note_is_not_silently_overwritten(self):
+        self.image()
+        note = discover(self.folder)[0].note
+        note.unlink()
+        with self.assertRaises(ProjectError):
+            save_note(note, 'My draft', b'')
+
+
+class WindowTests(ProjectFixture):
+    def setUp(self):
+        super().setUp()
+        self.root = self.folder
+        self.folder = self.root / 'Nursery'
+        self.folder.mkdir()
+        self.image('Alice.png')
+        self.image('Bob.png')
+        self.config = QSettings(str(self.root / 'settings.ini'), QSettings.Format.IniFormat)
+        self.window = MainWindow(self.root, settings=self.config)
+        self.window.show()
+        APP.processEvents()
+        self.addCleanup(self.dispose)
+
+    def dispose(self):
+        self.window.dirty = False
+        self.window.refresh_timer.stop()
+        self.window.close()
+        self.window.deleteLater()
+        APP.processEvents()
+
+    def test_switch_saves_and_reloads_correct_notes(self):
+        self.assertEqual(self.window.current.name, 'Alice')
+        self.window.editor.setPlainText('# Alice\nA brave explorer.')
+        self.window.tree.setCurrentItem(self.window.tree.topLevelItem(1))
+        self.assertEqual(self.window.current.name, 'Bob')
+        self.assertEqual((self.folder / 'Notes/Alice.md').read_text(), '# Alice\nA brave explorer.')
+        self.window.editor.setPlainText('Bob’s story')
+        self.window.tree.setCurrentItem(self.window.tree.topLevelItem(0))
+        self.assertEqual(self.window.editor.toPlainText(), '# Alice\nA brave explorer.')
+        self.assertEqual((self.folder / 'Notes/Bob.md').read_text(), 'Bob’s story')
+
+    def test_birth_year_autosaves_and_follows_selected_character(self):
+        self.window.editor.setPlainText('# Alice\nHer story.')
+        self.window.birth_year.setText('0098')
+        alice_note = self.window.current.note
+        self.assertEqual(alice_note.read_text(), '---\nbirth_year: "0098"\n---\n# Alice\nHer story.')
+        self.window.tree.setCurrentItem(self.window.tree.topLevelItem(1))
+        self.assertEqual(self.window.birth_year.text(), '')
+        self.window.birth_year.setText('120 BCE')
+        self.window.tree.setCurrentItem(self.window.tree.topLevelItem(0))
+        self.assertEqual(self.window.birth_year.text(), '0098')
+        self.assertEqual(self.window.editor.toPlainText(), '# Alice\nHer story.')
+        self.window.editor.setPlainText('Updated notes')
+        self.assertIn('birth_year: "0098"', alice_note.read_text())
+        reopened = MainWindow(self.root, settings=self.config)
+        try:
+            self.assertEqual(reopened.birth_year.text(), '0098')
+            self.assertEqual(reopened.editor.toPlainText(), 'Updated notes')
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+        self.window.birth_year.clear()
+        self.assertNotIn('birth_year:', alice_note.read_text())
+        self.window.clear_character()
+        self.assertEqual(self.window.birth_year.text(), '')
+        self.assertFalse(self.window.birth_year.isEnabled())
+
+    def test_birth_year_external_conflict_keeps_draft_and_blocks_switch(self):
+        note = self.window.current.note
+        note.write_text('External edit', encoding='utf-8')
+        self.window.birth_year.setText('1984')
+        self.assertTrue(self.window.dirty)
+        with patch.object(QMessageBox, 'warning'):
+            self.window.tree.setCurrentItem(self.window.tree.topLevelItem(1))
+        self.assertEqual(self.window.current.name, 'Alice')
+        self.assertEqual(self.window.birth_year.text(), '1984')
+        self.assertEqual(note.read_text(), 'External edit')
+
+    def test_portrait_age_updates_with_birth_year_current_year_and_selection(self):
+        self.window.set_current_year(2026)
+        self.window.birth_year.setText('2000')
+        age = self.window.portrait.age
+        APP.processEvents()
+        self.assertEqual(age.text(), '26 Years Old')
+        self.assertTrue(age.isVisible())
+        self.assertGreater(age.y(), self.window.title.geometry().bottom())
+        calendar = self.window.year_button
+        calendar.choose_year(calendar.model.index(2030 - calendar.model.first_year))
+        self.assertEqual(age.text(), '30 Years Old')
+        self.window.birth_year.setText('2001')
+        self.assertEqual(age.text(), '29 Years Old')
+        self.window.tree.setCurrentItem(self.window.tree.topLevelItem(1))
+        self.assertTrue(age.isHidden())
+        self.window.birth_year.setText('2030')
+        self.assertEqual(age.text(), '0 Years Old')
+        self.window.tree.setCurrentItem(self.window.tree.topLevelItem(0))
+        self.assertEqual(age.text(), '29 Years Old')
+        reopened = MainWindow(self.root, settings=self.config)
+        try:
+            self.assertEqual(reopened.portrait.age.text(), '29 Years Old')
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+
+    def test_portrait_age_hides_without_a_numeric_birth_year_or_character(self):
+        self.window.set_current_year(100)
+        self.window.birth_year.setText('-20')
+        self.assertEqual(self.window.portrait.age.text(), '120 Years Old')
+        for value in ('', 'Unknown', '120 BCE', '2000.5'):
+            self.window.birth_year.setText(value)
+            self.assertTrue(self.window.portrait.age.isHidden())
+            self.assertEqual(self.window.portrait.age.text(), '')
+        self.window.birth_year.setText('80')
+        self.window.clear_character()
+        self.assertTrue(self.window.portrait.age.isHidden())
+
+    def test_calendar_hover_scroll_selection_and_persistence(self):
+        from PySide6.QtCore import QPoint, QPointF
+        from PySide6.QtGui import QEnterEvent, QWheelEvent
+
+        calendar = self.window.year_button
+        self.assertGreater(calendar.x(), self.window.open_folder.x())
+        self.assertFalse(calendar.icon().pixmap(20, 20).isNull())
+        APP.sendEvent(calendar, QEnterEvent(QPointF(5, 5), QPointF(5, 5), QPointF(calendar.mapToGlobal(QPoint(5, 5)))))
+        self.assertTrue(calendar.popup.isVisible())
+        self.assertEqual(calendar.years.currentIndex().data(), str(calendar.year))
+        bar = calendar.years.verticalScrollBar()
+        previous = bar.value()
+        viewport = calendar.years.viewport()
+        position = QPointF(viewport.rect().center())
+        wheel = QWheelEvent(position, QPointF(viewport.mapToGlobal(viewport.rect().center())),
+                            QPoint(), QPoint(0, -120), Qt.MouseButton.NoButton,
+                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        APP.sendEvent(viewport, wheel)
+        self.assertGreater(bar.value(), previous)
+        selected = calendar.model.index(calendar.year + 3 - calendar.model.first_year)
+        calendar.years.scrollTo(selected)
+        APP.processEvents()
+        QTest.mouseClick(viewport, Qt.MouseButton.LeftButton,
+                         pos=calendar.years.visualRect(selected).center())
+        self.assertFalse(calendar.popup.isVisible())
+        self.assertEqual(self.config.value('current_year', type=int), calendar.year)
+        self.assertIn(str(calendar.year), calendar.toolTip())
+        reopened = MainWindow(self.root, settings=self.config)
+        try:
+            self.assertEqual(reopened.year_button.year, calendar.year)
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+
+    def test_calendar_rolls_in_both_directions_and_dismisses_on_leave(self):
+        calendar = self.window.year_button
+        calendar.show_years()
+        first, last = calendar.model.first_year, calendar.model.last_year
+        bar = calendar.years.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        self.assertGreater(calendar.model.last_year, last)
+        bar.setValue(0)
+        self.assertLess(calendar.model.first_year, first)
+        with patch('character_builder.app.QCursor.pos', return_value=calendar.popup.mapToGlobal(calendar.popup.rect().center())):
+            for _ in range(4):
+                calendar.check_pointer()
+            self.assertTrue(calendar.popup.isVisible())
+        with patch('character_builder.app.QCursor.pos', return_value=self.window.editor.mapToGlobal(self.window.editor.rect().center())):
+            for _ in range(3):
+                calendar.check_pointer()
+        self.assertFalse(calendar.popup.isVisible())
+
+    def add_group(self, name='Retro'):
+        group = self.root / name
+        group.mkdir()
+        image = QImage(str(self.folder / 'Alice.png'))
+        self.assertTrue(image.save(str(group / 'Alice.png')))
+        return group
+
+    def test_group_switch_saves_isolates_notes_and_remembers_selection(self):
+        group = self.add_group()
+        self.window.refresh()
+        self.assertEqual(self.window.group_combo.currentText(), 'Nursery')
+        self.assertEqual(self.window.group_combo.count(), 2)
+        self.assertFalse((group / 'Notes').exists())
+        self.window.editor.setPlainText('Nursery Alice')
+        self.window.search.setText('Bob')
+        self.window.group_combo.setCurrentIndex(1)
+        self.assertEqual(self.window.group, group)
+        self.assertEqual(self.window.current.image, group / 'Alice.png')
+        self.assertEqual(self.window.editor.toPlainText(), '')
+        self.assertEqual(self.window.search.text(), '')
+        self.assertEqual((self.folder / 'Notes/Alice.md').read_text(), 'Nursery Alice')
+        self.window.editor.setPlainText('Retro Alice')
+        self.window.group_combo.setCurrentIndex(0)
+        self.assertEqual((group / 'Notes/Alice.md').read_text(), 'Retro Alice')
+        self.assertEqual(self.window.editor.toPlainText(), 'Nursery Alice')
+        self.window.group_combo.setCurrentIndex(1)
+        self.assertEqual(self.config.value('group'), str(group))
+        reopened = MainWindow(settings=self.config)
+        try:
+            self.assertEqual(reopened.project, self.root)
+            self.assertEqual(reopened.group, group)
+            self.assertEqual(reopened.editor.toPlainText(), 'Retro Alice')
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+
+    def test_failed_save_blocks_group_switch(self):
+        self.add_group()
+        self.window.refresh()
+        with patch('character_builder.app.save_note', side_effect=ProjectError('Disk full')):
+            self.window.editor.setPlainText('Keep my draft')
+            with patch.object(QMessageBox, 'warning'):
+                self.window.group_combo.setCurrentIndex(1)
+        self.assertEqual(self.window.group, self.folder)
+        self.assertEqual(self.window.group_combo.currentText(), 'Nursery')
+        self.assertEqual(self.window.editor.toPlainText(), 'Keep my draft')
+        self.assertTrue(self.window.dirty)
+
+    def test_invalid_group_keeps_current_group(self):
+        group = self.add_group()
+        QImage(str(group / 'Alice.png')).save(str(group / 'Alice.jpg'))
+        self.window.refresh()
+        with patch.object(QMessageBox, 'warning') as warning:
+            self.window.group_combo.setCurrentIndex(1)
+            warning.assert_called_once()
+        self.assertEqual(self.window.group, self.folder)
+        self.assertEqual(self.window.group_combo.currentText(), 'Nursery')
+        self.assertFalse((group / 'Notes').exists())
+
+    def test_hover_opens_group_choices(self):
+        from PySide6.QtGui import QEnterEvent
+        from PySide6.QtCore import QPointF
+        combo = self.window.group_combo
+        combo.hidePopup()
+        APP.sendEvent(combo, QEnterEvent(QPointF(5, 5), QPointF(5, 5), QPointF(5, 5)))
+        self.assertTrue(combo.view().isVisible())
+        combo.hidePopup()
+
+    def test_group_menu_stays_open_inside_and_closes_when_pointer_leaves(self):
+        combo = self.window.group_combo
+        combo.hidePopup()
+        with patch('character_builder.app.QCursor.pos', return_value=combo.mapToGlobal(combo.rect().center())):
+            combo.showPopup()
+            QTest.qWait(100)
+            self.assertTrue(combo.view().isVisible())
+        popup = combo.view().window()
+        with patch('character_builder.app.QCursor.pos', return_value=popup.mapToGlobal(popup.rect().center())):
+            QTest.qWait(100)
+            self.assertTrue(combo.view().isVisible())
+        with patch('character_builder.app.QCursor.pos', return_value=self.window.editor.mapToGlobal(self.window.editor.rect().center())):
+            QTest.qWait(100)
+            self.assertFalse(combo.view().isVisible())
+
+    def test_refresh_updates_group_folders_and_handles_removed_group(self):
+        group = self.add_group()
+        self.window.refresh()
+        self.window.group_combo.setCurrentIndex(1)
+        import shutil
+        shutil.rmtree(group)
+        self.window.refresh()
+        self.assertEqual(self.window.group, self.folder)
+        self.assertEqual(self.window.group_combo.count(), 1)
+        self.assertIn(str(self.root), self.window.watcher.directories())
+        self.assertIn(str(self.folder), self.window.watcher.directories())
+
+    def test_each_edit_saves_immediately_and_preserves_cursor_and_undo(self):
+        self.window.editor.setFocus()
+        text = 'A quiet story'
+        for index, character in enumerate(text, 1):
+            QTest.keyClicks(self.window.editor, character)
+            self.assertFalse(self.window.dirty)
+            self.assertEqual((self.folder / 'Notes/Alice.md').read_text(), text[:index])
+        self.assertTrue(self.window.editor.document().isUndoAvailable())
+        self.assertEqual(self.window.editor.textCursor().position(), len(text))
+
+    def test_formatting_and_theme_changes_do_not_save_or_change_source(self):
+        source = ('# Alice\n😀 *brave* and **kind**\n- Explorer\n'
+                  '```python\nx = 1\n```\n'
+                  '| Trait | Value |\n| --- | --- |\n| Age | 23 |\nBody')
+        note = self.window.current.note
+        note.write_text(source, encoding='utf-8')
+        self.window.refresh()
+        APP.processEvents()
+        before = note.stat().st_mtime_ns
+        editor = self.window.editor
+        undo_steps = editor.document().availableUndoSteps()
+        for line in range(editor.document().blockCount()):
+            editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(line)))
+        self.window.set_theme('dark')
+        self.window.set_theme('light')
+        QTest.qWait(750)
+        self.assertFalse(self.window.dirty)
+        self.assertEqual(editor.toPlainText(), source)
+        self.assertEqual(note.read_text(encoding='utf-8'), source)
+        self.assertEqual(note.stat().st_mtime_ns, before)
+        self.assertEqual(editor.document().availableUndoSteps(), undo_steps)
+        heading_formats = editor.document().firstBlock().layout().formats()
+        self.assertGreater(heading_formats[-1].format.fontPointSize(), 12)
+
+    def test_styled_edits_autosave_and_undo_keeps_markdown(self):
+        editor = self.window.editor
+        editor.setPlainText('# Alice\n- Brave')
+        editor.moveCursor(QTextCursor.MoveOperation.End)
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        QTest.keyClicks(editor, '**Kind**')
+        expected = '# Alice\n- Brave\n- **Kind**'
+        self.window.set_theme('dark')
+        self.assertFalse(self.window.dirty)
+        self.assertEqual(self.window.current.note.read_text(), expected)
+        editor.undo()
+        self.assertFalse(self.window.dirty)
+        self.assertNotEqual(editor.toPlainText(), expected)
+        self.assertEqual(self.window.current.note.read_text(), editor.toPlainText())
+        editor.redo()
+        self.assertFalse(self.window.dirty)
+        self.assertEqual(editor.toPlainText(), expected)
+        self.assertEqual(self.window.current.note.read_text(), expected)
+
+    def test_conflict_keeps_draft_and_prevents_switch(self):
+        (self.folder / 'Notes/Alice.md').write_text('External change')
+        self.window.editor.setPlainText('My precious draft')
+        with patch.object(QMessageBox, 'warning') as warning:
+            self.window.tree.setCurrentItem(self.window.tree.topLevelItem(1))
+            warning.assert_called_once()
+        self.assertEqual(self.window.current.name, 'Alice')
+        self.assertEqual(self.window.tree.currentItem().text(0), 'Alice')
+        self.assertEqual(self.window.editor.toPlainText(), 'My precious draft')
+        self.assertTrue(self.window.dirty)
+        self.assertEqual((self.folder / 'Notes/Alice.md').read_text(), 'External change')
+
+    def test_close_saves(self):
+        self.window.editor.setPlainText('Save on close')
+        self.assertTrue(self.window.close())
+        self.assertEqual((self.folder / 'Notes/Alice.md').read_text(), 'Save on close')
+
+    def test_top_panel_control_opens_separate_right_panel_and_keeps_notes_visible(self):
+        self.window.editor.setPlainText('Keep these notes')
+        self.assertTrue(self.window.right_panel.isHidden())
+        icon = self.window.panel_button.icon().pixmap(18, 18).toImage()
+        self.window.panel_button.click()
+        APP.processEvents()
+        self.assertTrue(self.window.right_panel.isVisible())
+        self.assertTrue(self.window.notes_card.isVisible())
+        self.assertTrue(self.window.editor.isVisible())
+        self.assertIs(self.window.outer_split.widget(2), self.window.right_panel)
+        self.assertGreater(self.window.right_panel.x(), self.window.outer_split.widget(1).x())
+        self.assertEqual(self.window.panel_button.toolTip(), 'Close right panel')
+        self.assertTrue(self.window.panel_button.isChecked())
+        self.assertEqual(self.window.panel_button.icon().pixmap(18, 18).toImage(), icon)
+        self.window.panel_button.click()
+        APP.processEvents()
+        self.assertTrue(self.window.right_panel.isHidden())
+        self.assertTrue(self.window.notes_card.isVisible())
+        self.assertEqual(self.window.panel_button.toolTip(), 'Open right panel')
+        self.assertFalse(self.window.panel_button.isChecked())
+        self.assertEqual(self.window.editor.toPlainText(), 'Keep these notes')
+
+    def test_top_window_controls(self):
+        self.window.maximize_button.click()
+        APP.processEvents()
+        self.assertTrue(self.window.isMaximized())
+        self.assertEqual(self.window.maximize_button.toolTip(), 'Restore')
+        self.window.maximize_button.click()
+        APP.processEvents()
+        self.assertFalse(self.window.isMaximized())
+        self.window.minimize_button.click()
+        self.assertTrue(self.window.isMinimized())
+        self.window.showNormal()
+        for theme in ('dark', 'light'):
+            self.window.set_theme(theme)
+            for control in self.window.top_buttons:
+                self.assertFalse(control.icon().pixmap(18, 18).isNull())
+
+    def test_top_close_control_respects_save_failure(self):
+        with patch('character_builder.app.save_note', side_effect=ProjectError('Disk full')):
+            self.window.editor.setPlainText('Keep my draft')
+            with patch.object(QMessageBox, 'warning'):
+                self.window.close_button.click()
+        self.assertTrue(self.window.isVisible())
+        self.assertTrue(self.window.dirty)
+        self.window.close_button.click()
+        self.assertFalse(self.window.isVisible())
+        self.assertEqual(self.window.current.note.read_text(), 'Keep my draft')
+
+    def test_failed_save_blocks_close(self):
+        with patch('character_builder.app.save_note', side_effect=ProjectError('Disk full')):
+            self.window.editor.setPlainText('Keep me')
+            with patch.object(QMessageBox, 'warning'):
+                self.assertFalse(self.window.close())
+        self.assertEqual(self.window.editor.toPlainText(), 'Keep me')
+
+    def test_failed_autosave_keeps_text_and_next_edit_retries(self):
+        with patch('character_builder.app.save_note', side_effect=ProjectError('Disk full')):
+            with patch.object(QMessageBox, 'warning') as warning:
+                self.window.editor.setPlainText('Keep my draft')
+                warning.assert_not_called()
+        self.assertTrue(self.window.dirty)
+        self.assertEqual(self.window.current.note.read_text(), '')
+        self.assertIn('Not saved', self.window.save_status.text())
+        self.assertEqual(self.window.save_status.toolTip(), 'Disk full')
+        self.window.editor.moveCursor(QTextCursor.MoveOperation.End)
+        QTest.keyClicks(self.window.editor, '!')
+        self.assertFalse(self.window.dirty)
+        self.assertEqual(self.window.current.note.read_text(), 'Keep my draft!')
+        self.assertEqual(self.window.save_status.toolTip(), '')
+
+    def test_search_and_external_refresh(self):
+        self.window.search.setText('BOB')
+        self.assertTrue(self.window.tree.topLevelItem(0).isHidden())
+        self.assertFalse(self.window.tree.topLevelItem(1).isHidden())
+        self.window.search.clear()
+        (self.folder / 'Notes/Alice.md').write_text('# External heading\n\nHello')
+        self.window.refresh()
+        self.assertEqual(self.window.editor.toPlainText(), '# External heading\n\nHello')
+        self.image('Carol.webp')
+        self.window.refresh()
+        self.assertEqual(self.window.tree.topLevelItemCount(), 3)
+        self.assertTrue((self.folder / 'Notes/Carol.md').exists())
+
+    def test_folder_selection_persists_and_empty_project(self):
+        other = self.folder / 'Other'
+        other.mkdir()
+        self.window.editor.setPlainText('Save before project switch')
+        self.assertTrue(self.window.open_project(other))
+        self.assertEqual((self.folder / 'Notes/Alice.md').read_text(), 'Save before project switch')
+        self.assertIsNone(self.window.current)
+        self.assertFalse(self.window.editor.isEnabled())
+        self.assertEqual(self.window.group_combo.count(), 0)
+        self.assertFalse(self.window.group_combo.isEnabled())
+        self.assertFalse((other / 'Notes').exists())
+        self.assertEqual(self.config.value('project'), str(other))
+        dialog = SettingsDialog(other, self.window)
+        self.assertEqual(dialog.folder.text(), str(other))
+        dialog.deleteLater()
+
+
+if __name__ == '__main__':
+    unittest.main()
