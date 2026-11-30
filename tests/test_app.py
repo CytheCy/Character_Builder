@@ -169,7 +169,6 @@ class WindowTests(ProjectFixture):
         window = self.window
         window.editor.setPlainText('# Alice\nHer story.')
         window.birth_year.setText('0098')
-        window.toggle_right_panel()
         self.assertEqual(window.link_combo.count(), 1)
         self.assertEqual(window.link_combo.itemText(0), 'Bob')
         self.assertEqual(window.link_combo.completer().filterMode(), Qt.MatchFlag.MatchContains)
@@ -283,7 +282,7 @@ class WindowTests(ProjectFixture):
     def test_portrait_age_updates_with_birth_year_current_year_and_selection(self):
         self.window.set_current_year(2026)
         self.window.birth_year.setText('2000')
-        age = self.window.portrait.age
+        age = self.window.age
         APP.processEvents()
         self.assertEqual(age.text(), '26 Years Old')
         self.assertTrue(age.isVisible())
@@ -301,7 +300,7 @@ class WindowTests(ProjectFixture):
         self.assertEqual(age.text(), '29 Years Old')
         reopened = MainWindow(self.root, settings=self.config)
         try:
-            self.assertEqual(reopened.portrait.age.text(), '29 Years Old')
+            self.assertEqual(reopened.age.text(), '29 Years Old')
         finally:
             reopened.close()
             reopened.deleteLater()
@@ -309,14 +308,14 @@ class WindowTests(ProjectFixture):
     def test_portrait_age_hides_without_a_numeric_birth_year_or_character(self):
         self.window.set_current_year(100)
         self.window.birth_year.setText('-20')
-        self.assertEqual(self.window.portrait.age.text(), '120 Years Old')
+        self.assertEqual(self.window.age.text(), '120 Years Old')
         for value in ('', 'Unknown', '120 BCE', '2000.5'):
             self.window.birth_year.setText(value)
-            self.assertTrue(self.window.portrait.age.isHidden())
-            self.assertEqual(self.window.portrait.age.text(), '')
+            self.assertTrue(self.window.age.isHidden())
+            self.assertEqual(self.window.age.text(), '')
         self.window.birth_year.setText('80')
         self.window.clear_character()
-        self.assertTrue(self.window.portrait.age.isHidden())
+        self.assertTrue(self.window.age.isHidden())
 
     def test_calendar_hover_scroll_selection_and_persistence(self):
         from PySide6.QtCore import QPoint, QPointF
@@ -535,27 +534,39 @@ class WindowTests(ProjectFixture):
         self.assertTrue(self.window.close())
         self.assertEqual((self.folder / 'Notes/Alice.md').read_text(), 'Save on close')
 
-    def test_top_panel_control_opens_separate_right_panel_and_keeps_notes_visible(self):
+    def test_right_panel_visible_by_default_and_keeps_notes_visible(self):
         self.window.editor.setPlainText('Keep these notes')
-        self.assertTrue(self.window.right_panel.isHidden())
-        icon = self.window.panel_button.icon().pixmap(18, 18).toImage()
-        self.window.panel_button.click()
-        APP.processEvents()
         self.assertTrue(self.window.right_panel.isVisible())
+        self.assertTrue(self.window.portrait.isVisible())
         self.assertTrue(self.window.notes_card.isVisible())
         self.assertTrue(self.window.editor.isVisible())
         self.assertIs(self.window.outer_split.widget(2), self.window.right_panel)
         self.assertGreater(self.window.right_panel.x(), self.window.outer_split.widget(1).x())
-        self.assertEqual(self.window.panel_button.toolTip(), 'Close right panel')
-        self.assertTrue(self.window.panel_button.isChecked())
-        self.assertEqual(self.window.panel_button.icon().pixmap(18, 18).toImage(), icon)
-        self.window.panel_button.click()
-        APP.processEvents()
-        self.assertTrue(self.window.right_panel.isHidden())
-        self.assertTrue(self.window.notes_card.isVisible())
-        self.assertEqual(self.window.panel_button.toolTip(), 'Open right panel')
-        self.assertFalse(self.window.panel_button.isChecked())
+        self.assertEqual(self.window.top_buttons, (self.window.minimize_button,
+                                                 self.window.maximize_button,
+                                                 self.window.close_button))
         self.assertEqual(self.window.editor.toPlainText(), 'Keep these notes')
+
+    def test_panel_widths_save_on_drag_and_restore_after_reopening(self):
+        self.window.outer_split.moveSplitter(310, 1)
+        self.window.outer_split.moveSplitter(self.window.outer_split.width() - 310, 2)
+        APP.processEvents()
+        widths = self.window.outer_split.sizes()
+        window_size = self.window.size()
+        stored = QSettings(self.config.fileName(), QSettings.Format.IniFormat)
+        self.assertEqual(stored.value('panel_state'), self.window.outer_split.saveState())
+        self.assertTrue(self.window.close())
+        reopened = MainWindow(self.root, settings=stored)
+        try:
+            # Offscreen geometry restoration clamps to the virtual screen.
+            reopened.resize(window_size)
+            reopened.show()
+            APP.processEvents()
+            self.assertEqual(reopened.outer_split.sizes(), widths)
+            self.assertTrue(reopened.right_panel.isVisible())
+        finally:
+            reopened.close()
+            reopened.deleteLater()
 
     def test_top_window_controls(self):
         self.window.maximize_button.click()

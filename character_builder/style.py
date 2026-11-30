@@ -33,7 +33,6 @@ QListView::item { border-radius: 5px; }
 QListView::item:hover { background: #e9eee3; }
 QListView::item:selected { background: #d8e7c5; color: #213329; }
 QPushButton#windowAction, QPushButton#closeAction { background: transparent; border: none; border-radius: 5px; padding: 0; }
-QPushButton#panelAction { background: transparent; border: none; padding: 0; }
 QPushButton#windowAction:hover { background: #e0e6da; }
 QPushButton#windowAction:pressed { background: #cbd8c1; }
 QPushButton#windowAction:checked { background: #d8e7c5; }

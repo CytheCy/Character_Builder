@@ -277,18 +277,6 @@ class Portrait(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.pixmap = QPixmap()
         self.message = 'Select a character to see their portrait'
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
-        self.title = label('Every character has a story.', 'title')
-        self.title.setWordWrap(True)
-        self.title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        layout.addWidget(self.title)
-        self.age = label('', 'muted')
-        self.age.setAccessibleName('Character age')
-        self.age.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        layout.addWidget(self.age)
-        self.age.hide()
-        layout.addStretch()
 
     def load(self, path: Path | None):
         self.pixmap = QPixmap()
@@ -308,9 +296,7 @@ class Portrait(QFrame):
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        heading_bottom = (self.age.geometry().bottom() if not self.age.isHidden()
-                          else self.title.geometry().bottom())
-        available = self.rect().adjusted(16, heading_bottom + 12, -16, -12)
+        available = self.rect().adjusted(12, 12, -12, -12)
         if available.isEmpty():
             return
         if self.pixmap.isNull():
@@ -405,6 +391,10 @@ class MainWindow(QMainWindow):
         geometry = self.settings.value('geometry')
         if geometry:
             self.restoreGeometry(geometry)
+        panel_state = self.settings.value('panel_state')
+        if panel_state:
+            self.outer_split.restoreState(panel_state)
+        self.outer_split.splitterMoved.connect(self.save_panel_widths)
         saved = self.settings.value('project', '')
         # Upgrade the former default project to its containing group library.
         if not project and saved == str(EXAMPLE / 'Nursery'):
@@ -427,20 +417,15 @@ class MainWindow(QMainWindow):
         top.setContentsMargins(12, 4, 8, 4)
         top.setSpacing(4)
         top.addStretch()
-        self.panel_button = icon_button('panel-right', 'Open right panel',
-                                        self.toggle_right_panel, 'Open right panel')
-        self.panel_button.setCheckable(True)
         self.minimize_button = icon_button('minus', 'Minimize', self.showMinimized, 'Minimize')
         self.maximize_button = icon_button('maximize', 'Maximize', self.toggle_maximized, 'Maximize')
         self.close_button = icon_button('x', 'Close', self.close, 'Close')
-        self.top_buttons = (self.panel_button, self.minimize_button,
-                            self.maximize_button, self.close_button)
+        self.top_buttons = (self.minimize_button, self.maximize_button, self.close_button)
         for control in self.top_buttons:
             control.setObjectName('closeAction' if control is self.close_button else 'windowAction')
             control.setFixedSize(36, 32)
             control.setIconSize(QSize(18, 18))
             top.addWidget(control)
-        self.panel_button.setObjectName('panelAction')
         row.addWidget(self.title_bar)
         self.outer_split = QSplitter(Qt.Orientation.Horizontal)
         self.outer_split.setChildrenCollapsible(False)
@@ -501,12 +486,13 @@ class MainWindow(QMainWindow):
 
         self.subtitle = label('Choose a project in Settings to begin.', 'muted')
         main.addWidget(self.subtitle)
-        self.detail_split = QSplitter(Qt.Orientation.Vertical)
-        self.detail_split.setChildrenCollapsible(False)
-        self.detail_split.setHandleWidth(13)
-        self.portrait = Portrait()
-        self.title = self.portrait.title
-        self.detail_split.addWidget(self.portrait)
+        self.title = label('Every character has a story.', 'title')
+        self.title.setWordWrap(True)
+        main.addWidget(self.title)
+        self.age = label('', 'muted')
+        self.age.setAccessibleName('Character age')
+        main.addWidget(self.age)
+        self.age.hide()
 
         notes_card = QFrame()
         self.notes_card = notes_card
@@ -524,22 +510,15 @@ class MainWindow(QMainWindow):
         self.editor.setAccessibleName('Character notes Markdown editor')
         notes.addWidget(self.editor, 1)
         footer = QHBoxLayout()
-        self.note_filename = label('MARKDOWN · .md', 'muted')
         self.word_count = label('0 words', 'muted')
         self.save_status = label('Ready', 'muted')
-        footer.addWidget(self.note_filename)
         footer.addStretch()
         footer.addWidget(self.word_count)
         footer.addSpacing(16)
         footer.addWidget(self.save_status)
         notes.addLayout(footer)
-        self.detail_split.addWidget(notes_card)
-        self.detail_split.setSizes([470, 270])
-        main.addWidget(self.detail_split, 1)
-        self.footer = label('Your portraits. Your words. Your world.', 'muted')
-        main.addWidget(self.footer)
+        main.addWidget(notes_card, 1)
         self.outer_split.addWidget(content)
-        self.outer_split.setSizes([285, 935])
         self.outer_split.setStretchFactor(1, 1)
         self.right_panel = QFrame()
         self.right_panel.setObjectName('rightPanel')
@@ -548,6 +527,9 @@ class MainWindow(QMainWindow):
         self.right_panel.setMaximumWidth(450)
         panel_layout = QVBoxLayout(self.right_panel)
         panel_layout.setContentsMargins(20, 26, 20, 20)
+        self.portrait = Portrait()
+        panel_layout.addWidget(self.portrait, 1)
+        panel_layout.addSpacing(15)
         birth_year_label = label('Birth Year', 'sectionTitle')
         self.birth_year = QLineEdit()
         self.birth_year.setAccessibleName('Birth Year')
@@ -584,23 +566,9 @@ class MainWindow(QMainWindow):
         panel_layout.addWidget(self.add_link_button)
         panel_layout.addWidget(self.linked_list)
         panel_layout.addWidget(self.remove_link_button)
-        panel_layout.addStretch()
         self.outer_split.addWidget(self.right_panel)
-        self.right_panel.hide()
-        self._right_panel_width = 260
+        self.outer_split.setSizes([285, 675, 260])
         self._enable_notes(False)
-        self.update_top_controls()
-
-    def toggle_right_panel(self):
-        sizes = self.outer_split.sizes()
-        if self.right_panel.isHidden():
-            self.right_panel.show()
-            self.outer_split.setSizes([sizes[0], max(1, sizes[1] - self._right_panel_width),
-                                       self._right_panel_width])
-        else:
-            self._right_panel_width = sizes[2]
-            self.right_panel.hide()
-            self.outer_split.setSizes([sizes[0], sizes[1] + sizes[2], 0])
         self.update_top_controls()
 
     def toggle_maximized(self):
@@ -615,15 +583,10 @@ class MainWindow(QMainWindow):
             self.update_top_controls()
 
     def update_top_controls(self):
-        hidden = self.right_panel.isHidden()
-        panel_action = 'Open right panel' if hidden else 'Close right panel'
         maximize_action = 'Restore' if self.isMaximized() else 'Maximize'
-        self.panel_button.setAccessibleName(panel_action)
-        self.panel_button.setToolTip(panel_action)
-        self.panel_button.setChecked(not hidden)
         self.maximize_button.setAccessibleName(maximize_action)
         self.maximize_button.setToolTip(maximize_action)
-        names = ('panel-right', 'minus',
+        names = ('minus',
                  'restore' if self.isMaximized() else 'maximize', 'x')
         color = '#e3ebe2' if self.theme == 'dark' else '#39453b'
         for control, name in zip(self.top_buttons, names):
@@ -700,8 +663,6 @@ class MainWindow(QMainWindow):
         self.update_group_choices()
         folder = group or self.project
         self.setWindowTitle(f'{folder.name} — Character Builder')
-        self.footer.setText(str(folder))
-        self.footer.setToolTip(str(folder))
         self.populate_tree()
         self.watch_project()
 
@@ -890,8 +851,6 @@ class MainWindow(QMainWindow):
         self.title.setText(character.name)
         self.update_age()
         self.subtitle.hide()
-        self.note_filename.setText(f'Notes / {character.note.name}')
-        self.note_filename.setToolTip(str(character.note))
         self.save_status.setText('✓ All changes saved')
         self.save_status.setToolTip('')
         self.portrait.load(character.image)
@@ -901,6 +860,7 @@ class MainWindow(QMainWindow):
 
     def clear_character(self):
         self.current = None
+        self.title.setText('Every character has a story.')
         self.subtitle.show()
         self.loading = True
         self.note_metadata = ''
@@ -912,7 +872,6 @@ class MainWindow(QMainWindow):
         self.portrait.load(None)
         self._enable_notes(False)
         self.update_link_controls()
-        self.note_filename.setText('MARKDOWN · .md')
         self.save_status.setText('Ready')
 
     def text_changed(self):
@@ -933,9 +892,8 @@ class MainWindow(QMainWindow):
                 pass
             else:
                 text = f'{self.year_button.year - birth_year} Years Old'
-        self.portrait.age.setText(text)
-        self.portrait.age.setVisible(bool(text))
-        self.portrait.update()
+        self.age.setText(text)
+        self.age.setVisible(bool(text))
 
     def save_current(self, interactive: bool = True) -> bool:
         if not self.dirty or not self.current:
@@ -989,12 +947,16 @@ class MainWindow(QMainWindow):
         self.settings.sync()
         self.update_age()
 
+    def save_panel_widths(self):
+        self.settings.setValue('panel_state', self.outer_split.saveState())
+        self.settings.sync()
+
     def closeEvent(self, event):
         if not self.save_current():
             event.ignore()
             return
         self.settings.setValue('geometry', self.saveGeometry())
-        self.settings.sync()
+        self.save_panel_widths()
         event.accept()
 
 
