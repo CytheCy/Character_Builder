@@ -14,7 +14,8 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from character_builder.app import MainWindow, SettingsDialog
 from character_builder.project import (
     ProjectError, discover, discover_groups, read_birth_year, read_note, save_note,
-    split_note_metadata, write_birth_year,
+    linked_character_order, read_linked, set_character_link, split_note_metadata,
+    write_birth_year, write_linked,
 )
 from character_builder.style import STYLE
 
@@ -36,6 +37,44 @@ class ProjectFixture(unittest.TestCase):
 
 
 class ProjectTests(ProjectFixture):
+    def test_link_metadata_preserves_unicode_other_fields_and_line_endings(self):
+        metadata = '---\r\n# Keep this\r\nbirth_year: "0098"\r\ntags: [hero]\r\n---\r\n'
+        names = ['Zoë', 'A "quote"', '雪']
+        updated = write_linked(metadata, names)
+        self.assertEqual(set(read_linked(updated)), set(names))
+        self.assertEqual(write_linked(updated, []), metadata)
+        self.assertEqual(write_linked(updated, read_linked(updated)), updated)
+        with self.assertRaises(ProjectError):
+            write_linked('---\nlinked: invalid\n---\n', names)
+
+    def test_reciprocal_link_write_failure_rolls_back_and_conflicts_preserve_files(self):
+        self.image('Alice.png')
+        self.image('Bob.png')
+        alice, bob = discover(self.folder)
+        alice.note.write_text('Alice body', encoding='utf-8')
+        bob.note.write_text('---\nbirth_year: "1984"\n---\nBob body', encoding='utf-8')
+        before = alice.note.read_bytes(), bob.note.read_bytes()
+        def fail_second(path, text, expected):
+            if path == bob.note:
+                raise ProjectError('Disk full')
+            return save_note(path, text, expected)
+        with patch('character_builder.project.save_note', side_effect=fail_second):
+            with self.assertRaises(ProjectError):
+                set_character_link(alice, bob, True, before[0])
+        self.assertEqual((alice.note.read_bytes(), bob.note.read_bytes()), before)
+        with self.assertRaises(ProjectError):
+            set_character_link(alice, bob, True, b'stale')
+        self.assertEqual((alice.note.read_bytes(), bob.note.read_bytes()), before)
+
+    def test_linked_tree_components_cycles_and_missing_characters(self):
+        for name in ('Alice', 'Bob', 'Claire', 'Dora', 'Eve'):
+            self.image(f'{name}.png')
+        characters = discover(self.folder)
+        for character, names in zip(characters, [['Dora'], [], ['Alice'], ['Claire', 'Missing'], []]):
+            character.note.write_text(write_linked('', names), encoding='utf-8')
+        self.assertEqual([c.name for c in linked_character_order(characters)],
+                         ['Alice', 'Claire', 'Dora', 'Bob', 'Eve'])
+
     def test_birth_year_preserves_other_front_matter_and_body(self):
         metadata = '---\r\nname: Alice\r\n# Keep this\r\nbirth_year: 0098\r\ntags: [hero]\r\n---\r\n'
         body = '# Alice\n\nHer story.\n'
@@ -125,6 +164,73 @@ class WindowTests(ProjectFixture):
         self.window.close()
         self.window.deleteLater()
         APP.processEvents()
+
+    def test_search_add_reciprocal_links_persist_remove_and_preserve_editor(self):
+        window = self.window
+        window.editor.setPlainText('# Alice\nHer story.')
+        window.birth_year.setText('0098')
+        window.toggle_right_panel()
+        self.assertEqual(window.link_combo.count(), 1)
+        self.assertEqual(window.link_combo.itemText(0), 'Bob')
+        self.assertEqual(window.link_combo.completer().filterMode(), Qt.MatchFlag.MatchContains)
+        window.link_combo.setEditText('ob')
+        completer = window.link_combo.completer()
+        completer.setCompletionPrefix('ob')
+        self.assertEqual(completer.completionCount(), 1)
+        window.link_combo.setEditText('Bob')
+        QTest.mouseClick(window.add_link_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(window.linked_list.item(0).text(), 'Bob')
+        self.assertFalse(window.link_combo.isEnabled())
+        self.assertEqual(window.current.name, 'Alice')
+        self.assertTrue(window.editor.document().isUndoAvailable())
+        alice_note = self.folder / 'Notes/Alice.md'
+        bob_note = self.folder / 'Notes/Bob.md'
+        self.assertEqual(read_linked(split_note_metadata(alice_note.read_text())[0]), ['Bob'])
+        self.assertEqual(read_linked(split_note_metadata(bob_note.read_text())[0]), ['Alice'])
+        self.assertEqual(read_birth_year(split_note_metadata(alice_note.read_text())[0]), '0098')
+        self.assertEqual(split_note_metadata(alice_note.read_text())[1], '# Alice\nHer story.')
+        window.open_linked_character(window.linked_list.item(0))
+        self.assertEqual(window.current.name, 'Bob')
+        self.assertEqual(window.linked_list.item(0).text(), 'Alice')
+        reopened = MainWindow(self.root, settings=self.config)
+        try:
+            self.assertEqual(reopened.linked_list.item(0).text(), 'Bob')
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+        window.linked_list.setCurrentRow(0)
+        window.remove_link()
+        self.assertEqual(read_linked(split_note_metadata(alice_note.read_text())[0]), [])
+        self.assertEqual(read_linked(split_note_metadata(bob_note.read_text())[0]), [])
+        self.assertEqual(window.linked_list.count(), 0)
+
+    def test_link_reorders_tree_and_refreshes_external_links_without_losing_selection(self):
+        self.image('Zoe.png')
+        window = self.window
+        window.refresh()
+        window.link_combo.setEditText('Zoe')
+        window.add_link()
+        self.assertEqual([window.tree.topLevelItem(i).text(0) for i in range(3)], ['Alice', 'Zoe', 'Bob'])
+        self.assertEqual(window.current.name, 'Alice')
+        window.linked_list.setCurrentRow(0)
+        window.remove_link()
+        self.assertEqual([window.tree.topLevelItem(i).text(0) for i in range(3)], ['Alice', 'Bob', 'Zoe'])
+        note = self.folder / 'Notes/Zoe.md'
+        note.write_text(write_linked('', ['Alice']), encoding='utf-8')
+        window.refresh()
+        self.assertEqual([window.tree.topLevelItem(i).text(0) for i in range(3)], ['Alice', 'Zoe', 'Bob'])
+        self.assertEqual(window.current.name, 'Alice')
+
+    def test_link_failure_keeps_both_notes_and_panel_unchanged(self):
+        window = self.window
+        window.link_combo.setEditText('Bob')
+        with patch('character_builder.project.save_note', side_effect=ProjectError('Disk full')):
+            with patch.object(QMessageBox, 'warning') as warning:
+                window.add_link()
+                warning.assert_called_once()
+        self.assertEqual(window.linked_list.count(), 0)
+        self.assertEqual(window.current.note.read_bytes(), b'')
+        self.assertEqual((self.folder / 'Notes/Bob.md').read_bytes(), b'')
 
     def test_switch_saves_and_reloads_correct_notes(self):
         self.assertEqual(self.window.current.name, 'Alice')

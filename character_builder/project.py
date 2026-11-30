@@ -135,3 +135,101 @@ def save_note(path: Path, text: str, expected: bytes) -> bytes:
     if not file.commit():
         raise ProjectError(file.errorString())
     return data
+
+
+def read_linked(metadata: str) -> list[str]:
+    """Read the JSON flow sequence (valid YAML) written for character links."""
+    match = re.search(r'^linked:[ \t]*(.*)$', metadata, re.MULTILINE)
+    if not match:
+        return []
+    try:
+        names = json.loads(match[1])
+    except ValueError as error:
+        raise ProjectError('The linked metadata must be a JSON array of character names.') from error
+    if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+        raise ProjectError('The linked metadata must be a JSON array of character names.')
+    return list(dict.fromkeys(names))
+
+
+def write_linked(metadata: str, names: list[str]) -> str:
+    """Change only the linked field, keeping unrelated metadata intact."""
+    names = sorted(set(names), key=lambda name: (name.casefold(), name))
+    if names == read_linked(metadata):
+        return metadata
+    newline = '\r\n' if '\r\n' in metadata else '\n'
+    entry = f'linked: {json.dumps(names, ensure_ascii=False)}{newline}' if names else ''
+    if not metadata:
+        return f'---{newline}{entry}---{newline}' if entry else ''
+    lines = metadata.splitlines(keepends=True)
+    body = [line for line in lines[1:-1] if not line.startswith('linked:')]
+    return ''.join([lines[0], *body, entry, lines[-1]])
+
+
+def set_character_link(character: Character, other: Character, linked: bool,
+                       expected: bytes) -> tuple[str, bytes]:
+    """Save both ends of a relationship; undo the first write if the second fails."""
+    if character == other:
+        raise ProjectError('A character cannot link to itself.')
+    original_text, original = read_note(character.note)
+    if original != expected:
+        raise ProjectError('This note changed outside the app. Refresh before changing links.')
+    other_text, other_original = read_note(other.note)
+    updates = []
+    for person, target, text, before in (
+        (character, other, original_text, original),
+        (other, character, other_text, other_original),
+    ):
+        metadata, body = split_note_metadata(text)
+        names = read_linked(metadata)
+        names = [name for name in names if name != target.name]
+        if linked:
+            names.append(target.name)
+        metadata = write_linked(metadata, names)
+        if metadata and not metadata.endswith('\n'):
+            metadata += '\n'
+        updates.append((person.note, metadata + body, before, metadata))
+    written = []
+    try:
+        for path, text, before, metadata in updates:
+            after = save_note(path, text, before)
+            written.append((path, before, after))
+    except (OSError, ProjectError) as error:
+        for path, before, after in reversed(written):
+            try:
+                save_note(path, before.decode('utf-8'), after)
+            except (OSError, ProjectError) as rollback_error:
+                raise ProjectError(f'{error}\nCould not restore {path}: {rollback_error}\n'
+                                   'Refresh and check both characters’ links.') from error
+        raise
+    return updates[0][3], written[0][2]
+
+
+def linked_character_order(characters: list[Character]) -> list[Character]:
+    """Keep connected sets together, with stable name ordering within each set."""
+    by_name = {character.name: character for character in characters}
+    neighbors = {name: set() for name in by_name}
+    for character in characters:
+        try:
+            metadata, _ = split_note_metadata(read_note(character.note)[0])
+            for name in read_linked(metadata):
+                if name in by_name and name != character.name:
+                    neighbors[character.name].add(name)
+                    neighbors[name].add(character.name)
+        except (OSError, UnicodeError, ProjectError):
+            continue
+    key = lambda name: (name.casefold(), name)
+    result = []
+    visited = set()
+    for name in sorted(by_name, key=key):
+        if name in visited:
+            continue
+        pending, component = [name], set()
+        while pending:
+            member = pending.pop()
+            if member in component:
+                continue
+            component.add(member)
+            pending.extend(neighbors[member] - component)
+        visited.update(component)
+        result.extend(by_name[member] for member in sorted(component, key=key))
+    return result

@@ -15,14 +15,14 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
-    QAbstractItemView, QLabel, QLineEdit, QListView, QMainWindow, QMessageBox, QPushButton,
+    QAbstractItemView, QCompleter, QLabel, QLineEdit, QListView, QListWidget, QMainWindow, QMessageBox, QPushButton,
     QSizePolicy, QSplitter, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .project import (
     Character, ProjectError, discover, discover_groups, read_birth_year, read_note,
-    save_note, split_note_metadata, write_birth_year,
+    linked_character_order, read_linked, save_note, set_character_link, split_note_metadata, write_birth_year,
 )
 from .style import markdown_theme, theme_palette, theme_stylesheet
 from .markdown_editor import MarkdownHighlighter, NoteEditor
@@ -515,7 +515,6 @@ class MainWindow(QMainWindow):
         notes = QVBoxLayout(notes_card)
         notes.setContentsMargins(22, 15, 22, 13)
         notes.setSpacing(8)
-        notes.addWidget(label('Character notes', 'sectionTitle'))
         self.editor = NoteEditor()
         self.editor.set_paragraph_spacing(14)
         self.highlighter = MarkdownHighlighter(self.editor.document(), markdown_theme(self.theme), self.editor)
@@ -556,6 +555,35 @@ class MainWindow(QMainWindow):
         self.birth_year.textChanged.connect(self.text_changed)
         panel_layout.addWidget(birth_year_label)
         panel_layout.addWidget(self.birth_year)
+        linked_label = label('Linked', 'sectionTitle')
+        self.link_combo = QComboBox()
+        self.link_combo.setEditable(True)
+        self.link_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.link_combo.setMinimumWidth(0)
+        self.link_combo.setAccessibleName('Search characters to link')
+        self.link_combo.lineEdit().setPlaceholderText('Search characters…')
+        self.link_combo.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+        self.link_combo.completer().setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.link_combo.completer().setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        linked_label.setBuddy(self.link_combo)
+        self.add_link_button = QPushButton('Add link')
+        self.add_link_button.clicked.connect(self.add_link)
+        self.link_combo.lineEdit().returnPressed.connect(self.add_link)
+        self.linked_list = QListWidget()
+        self.linked_list.setAccessibleName('Linked characters')
+        self.linked_list.setMaximumHeight(220)
+        self.remove_link_button = QPushButton('Remove link')
+        self.remove_link_button.setEnabled(False)
+        self.remove_link_button.clicked.connect(self.remove_link)
+        self.linked_list.itemSelectionChanged.connect(
+            lambda: self.remove_link_button.setEnabled(bool(self.linked_list.selectedItems())))
+        self.linked_list.itemDoubleClicked.connect(self.open_linked_character)
+        panel_layout.addSpacing(20)
+        panel_layout.addWidget(linked_label)
+        panel_layout.addWidget(self.link_combo)
+        panel_layout.addWidget(self.add_link_button)
+        panel_layout.addWidget(self.linked_list)
+        panel_layout.addWidget(self.remove_link_button)
         panel_layout.addStretch()
         self.outer_split.addWidget(self.right_panel)
         self.right_panel.hide()
@@ -614,6 +642,9 @@ class MainWindow(QMainWindow):
     def _enable_notes(self, enabled: bool):
         self.editor.setEnabled(enabled)
         self.birth_year.setEnabled(enabled)
+        self.link_combo.setEnabled(enabled and self.link_combo.count() > 0)
+        self.add_link_button.setEnabled(self.link_combo.isEnabled())
+        self.linked_list.setEnabled(enabled)
 
     def open_project(self, folder: Path) -> bool:
         if not self.save_current():
@@ -689,7 +720,7 @@ class MainWindow(QMainWindow):
         self.tree.blockSignals(True)
         self.tree.clear()
         selected_item = None
-        for character in self.characters:
+        for character in linked_character_order(self.characters):
             item = QTreeWidgetItem([character.name])
             item.setIcon(0, thumbnail(character.image))
             item.setData(0, Qt.ItemDataRole.UserRole, character)
@@ -737,6 +768,79 @@ class MainWindow(QMainWindow):
             if changed:
                 self.select_item(self.tree.currentItem(), self.tree.currentItem())
         self.watch_project()
+
+        self.reorder_linked_tree()
+        self.update_link_controls()
+
+    def reorder_linked_tree(self):
+        """Move existing rows so selection and the editor's undo history survive."""
+        selected = self.tree.currentItem()
+        self.tree.blockSignals(True)
+        items = {}
+        while self.tree.topLevelItemCount():
+            item = self.tree.takeTopLevelItem(0)
+            items[item.data(0, Qt.ItemDataRole.UserRole).name] = item
+        for character in linked_character_order(self.characters):
+            self.tree.addTopLevelItem(items[character.name])
+        self.tree.setCurrentItem(selected)
+        self.tree.blockSignals(False)
+        self.filter_tree(self.search.text())
+
+    def update_link_controls(self):
+        self.linked_list.clear()
+        self.link_combo.clear()
+        names = []
+        error_text = ''
+        if self.current:
+            try:
+                names = read_linked(self.note_metadata)
+            except ProjectError as error:
+                error_text = str(error)
+            self.linked_list.addItems(names)
+            for character in self.characters:
+                if character != self.current and character.name not in names:
+                    self.link_combo.addItem(character.name)
+        self.link_combo.setCurrentIndex(-1)
+        enabled = bool(self.current and self.link_combo.count() and not error_text)
+        self.link_combo.setEnabled(enabled)
+        self.add_link_button.setEnabled(enabled)
+        self.linked_list.setToolTip(error_text or 'Double-click a linked character to open it.')
+
+    def add_link(self):
+        name = self.link_combo.currentText().strip()
+        self.change_link(name, True)
+
+    def remove_link(self):
+        item = self.linked_list.currentItem()
+        if item:
+            self.change_link(item.text(), False)
+
+    def change_link(self, name: str, linked: bool):
+        if not self.current:
+            return
+        other = next((character for character in self.characters if character.name == name), None)
+        if not other or other == self.current:
+            return
+        if not self.save_current():
+            return
+        try:
+            metadata, original = set_character_link(self.current, other, linked, self.original)
+        except (OSError, UnicodeError, ProjectError) as error:
+            QMessageBox.warning(self, 'Could not update linked characters', str(error))
+            return
+        self.note_metadata, self.original = metadata, original
+        self.save_status.setText('✓ All changes saved')
+        self.save_status.setToolTip('')
+        self.update_link_controls()
+        self.reorder_linked_tree()
+
+    def open_linked_character(self, linked_item):
+        for index in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(index)
+            if item.text(0) == linked_item.text():
+                self.search.clear()
+                self.tree.setCurrentItem(item)
+                return
 
     @staticmethod
     def _image_signature(characters):
@@ -792,6 +896,7 @@ class MainWindow(QMainWindow):
         self.save_status.setToolTip('')
         self.portrait.load(character.image)
         self._enable_notes(True)
+        self.update_link_controls()
         self.setWindowTitle(f'{character.name} — {self.group.name} — Character Builder')
 
     def clear_character(self):
@@ -806,6 +911,7 @@ class MainWindow(QMainWindow):
         self.update_age()
         self.portrait.load(None)
         self._enable_notes(False)
+        self.update_link_controls()
         self.note_filename.setText('MARKDOWN · .md')
         self.save_status.setText('Ready')
 
