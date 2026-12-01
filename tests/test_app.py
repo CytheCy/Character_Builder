@@ -9,13 +9,14 @@ from unittest.mock import patch
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QColor, QImage, QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QLabel, QMenu, QMessageBox
 
 from character_builder.app import MainWindow, SettingsDialog
 from character_builder.project import (
     ProjectError, discover, discover_groups, read_birth_year, read_note, save_note,
     linked_character_order, read_linked, set_character_link, split_note_metadata,
-    write_birth_year, write_linked,
+    read_metadata_text, write_birth_year, write_linked, read_relationship,
+    write_relationship, set_character_relationship,
 )
 from character_builder.style import STYLE
 
@@ -65,6 +66,54 @@ class ProjectTests(ProjectFixture):
         with self.assertRaises(ProjectError):
             set_character_link(alice, bob, True, b'stale')
         self.assertEqual((alice.note.read_bytes(), bob.note.read_bytes()), before)
+
+    def test_family_relationships_direction_multiple_parents_and_preservation(self):
+        for name in ('Alice', 'Bob', 'Claire'):
+            self.image(f'{name}.png')
+        alice, bob, claire = discover(self.folder)
+        alice.note.write_bytes(b'---\r\n# Keep\r\nlinked: ["Claire"]\r\n---\r\nAlice body')
+        bob.note.write_text('Bob body', encoding='utf-8')
+        set_character_relationship(alice, bob, True, alice.note.read_bytes(), 'children')
+        set_character_relationship(claire, bob, True, claire.note.read_bytes(), 'children')
+        metadata, body = split_note_metadata(alice.note.read_bytes().decode())
+        self.assertEqual(read_relationship(metadata, 'children'), ['Bob'])
+        self.assertEqual(read_relationship(metadata, 'parents'), [])
+        self.assertEqual(read_linked(metadata), ['Claire'])
+        self.assertIn('# Keep\r\n', metadata)
+        self.assertEqual(body, 'Alice body')
+        metadata, body = split_note_metadata(bob.note.read_text())
+        self.assertEqual(read_relationship(metadata, 'parents'), ['Alice', 'Claire'])
+        self.assertEqual(read_relationship(metadata, 'children'), [])
+        self.assertEqual(body, 'Bob body')
+        # Removal from the Parent side removes the corresponding Child entry.
+        set_character_relationship(bob, alice, False, bob.note.read_bytes(), 'parents')
+        self.assertEqual(read_relationship(split_note_metadata(alice.note.read_text())[0], 'children'), [])
+        self.assertEqual(read_relationship(split_note_metadata(bob.note.read_text())[0], 'parents'), ['Claire'])
+
+    def test_family_failure_conflict_and_invalid_metadata_preserve_notes(self):
+        self.image('Alice.png')
+        self.image('Bob.png')
+        alice, bob = discover(self.folder)
+        before = alice.note.read_bytes(), bob.note.read_bytes()
+        def fail_second(path, text, expected):
+            if path == bob.note:
+                raise ProjectError('Disk full')
+            return save_note(path, text, expected)
+        with patch('character_builder.project.save_note', side_effect=fail_second):
+            with self.assertRaises(ProjectError):
+                set_character_relationship(alice, bob, True, before[0], 'children')
+        self.assertEqual((alice.note.read_bytes(), bob.note.read_bytes()), before)
+        for other, expected in ((bob, b'stale'), (alice, before[0])):
+            with self.assertRaises(ProjectError):
+                set_character_relationship(alice, other, True, expected, 'children')
+        bob.note.write_text('---\nparents: invalid\n---\nBob', encoding='utf-8')
+        with self.assertRaises(ProjectError):
+            set_character_relationship(alice, bob, True, before[0], 'children')
+        self.assertEqual(alice.note.read_bytes(), before[0])
+        for field in ('children', 'parents'):
+            for value in ('invalid', '{}', '[1]'):
+                with self.assertRaises(ProjectError):
+                    write_relationship(f'---\n{field}: {value}\n---\n', field, ['Bob'])
 
     def test_linked_tree_components_cycles_and_missing_characters(self):
         for name in ('Alice', 'Bob', 'Claire', 'Dora', 'Eve'):
@@ -165,21 +214,354 @@ class WindowTests(ProjectFixture):
         self.window.deleteLater()
         APP.processEvents()
 
+    def test_character_text_metadata_autosaves_and_reloads(self):
+        window = self.window
+        note = window.current.note
+        body = '# Alice\nHer story.'
+        window.editor.setPlainText(body)
+        window.birth_year.setText('0098')
+        values = {
+            'last_name': 'O’Connor 雪',
+            'aka': 'The "Fox" #1',
+            'narrator_voice_prompt': 'Warm, measured voice.\nSay "hello" softly.\nKeep a steady pace.',
+        }
+        window.last_name.setText(values['last_name'])
+        window.aka.setText(values['aka'])
+        window.narrator_voice_prompt.setPlainText(values['narrator_voice_prompt'])
+        window.change_link('Bob', True)
+        metadata, saved_body = split_note_metadata(note.read_text())
+        self.assertEqual(saved_body, body)
+        self.assertEqual(read_birth_year(metadata), '0098')
+        self.assertEqual(read_linked(metadata), ['Bob'])
+        for key, value in values.items():
+            self.assertEqual(read_metadata_text(metadata, key), value)
+        window.tree.setCurrentItem(window.tree.topLevelItem(1))
+        for field in window.metadata_fields.values():
+            text = field.toPlainText() if hasattr(field, 'toPlainText') else field.text()
+            self.assertEqual(text, '')
+        window.tree.setCurrentItem(window.tree.topLevelItem(0))
+        self.assertEqual(window.last_name.text(), values['last_name'])
+        self.assertEqual(window.aka.text(), values['aka'])
+        self.assertEqual(window.narrator_voice_prompt.toPlainText(), values['narrator_voice_prompt'])
+        reopened = MainWindow(self.root, settings=self.config)
+        try:
+            self.assertEqual(reopened.last_name.text(), values['last_name'])
+            self.assertEqual(reopened.aka.text(), values['aka'])
+            self.assertEqual(reopened.narrator_voice_prompt.toPlainText(), values['narrator_voice_prompt'])
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+        for field in window.metadata_fields.values():
+            field.clear()
+        metadata, saved_body = split_note_metadata(note.read_text())
+        self.assertEqual(saved_body, body)
+        self.assertEqual(read_linked(metadata), ['Bob'])
+        for key in values:
+            self.assertNotIn(f'{key}:', metadata)
+        window.clear_character()
+        for field in window.metadata_fields.values():
+            self.assertFalse(field.isEnabled())
+
+    def test_note_font_shortcuts_persist_without_changing_source(self):
+        window = self.window
+        editor = window.editor
+        source = '# Heading\nA story.'
+        editor.setPlainText(source)
+        editor.setFocus()
+        APP.processEvents()
+        initial = editor.font().pixelSize()
+        QTest.keyClick(editor, Qt.Key.Key_Plus,
+                       Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(editor.font().pixelSize(), initial + 1)
+        QTest.keyClick(editor, Qt.Key.Key_Equal, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(editor.font().pixelSize(), initial + 2)
+        QTest.keyClick(editor, Qt.Key.Key_Minus, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(editor.font().pixelSize(), initial + 1)
+        window.set_theme('dark')
+        self.assertEqual(editor.font().pixelSize(), initial + 1)
+        self.assertEqual(editor.toPlainText(), source)
+        stored = QSettings(self.config.fileName(), QSettings.Format.IniFormat)
+        reopened = MainWindow(self.root, settings=stored)
+        try:
+            reopened.show()
+            APP.processEvents()
+            self.assertEqual(reopened.editor.font().pixelSize(), initial + 1)
+            self.assertEqual(reopened.editor.toPlainText(), source)
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+
+    def test_whitespace_shortcut_autosaves_and_is_one_undo_step(self):
+        editor = self.window.editor
+        source = '🌿  A   story\n\n\nNext\n \nLast'
+        editor.setPlainText(source)
+        editor.setFocus()
+        QTest.keyClick(editor, Qt.Key.Key_Backslash, Qt.KeyboardModifier.ControlModifier)
+        cleaned = '🌿 A story\nNext\nLast'
+        self.assertEqual(editor.toPlainText(), cleaned)
+        self.assertEqual(split_note_metadata(self.window.current.note.read_text())[1], cleaned)
+        QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(editor.toPlainText(), source)
+        self.assertEqual(split_note_metadata(self.window.current.note.read_text())[1], source)
+        # Limit cleanup to the selection and preserve surrounding source.
+        cursor = editor.textCursor()
+        cursor.setPosition(0)
+        cursor.setPosition(len('🌿  A   story'.encode('utf-16-le')) // 2,
+                           QTextCursor.MoveMode.KeepAnchor)
+        editor.setTextCursor(cursor)
+        QTest.keyClick(editor, Qt.Key.Key_Backslash, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(editor.toPlainText(), '🌿 A story\n\n\nNext\n \nLast')
+
+    def test_remove_markdown_lists_shortcut_preserves_other_formatting(self):
+        editor = self.window.editor
+        source = '# Heading\n- 🌿 **One**\n  * Two\n+ [x] Task\n1. Three\n02) Four\nPlain - text\n---'
+        expected = '# Heading\n🌿 **One**\n  Two\nTask\nThree\nFour\nPlain - text\n---'
+        editor.setPlainText(source)
+        editor.setFocus()
+        QTest.keyClick(editor, Qt.Key.Key_Slash, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(editor.toPlainText(), expected)
+        self.assertEqual(split_note_metadata(self.window.current.note.read_text())[1], expected)
+        QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(editor.toPlainText(), source)
+
+    def test_child_parent_panels_picker_navigation_removal_and_reopen(self):
+        window = self.window
+        self.assertTrue(window.parent_box.isHidden())
+        self.assertFalse(window.show_parent_button.isHidden())
+        window.editor.setPlainText('# Alice\nHer story.')
+        window.birth_year.setText('1980')
+        window.change_link('Bob', True)
+        window.child_picker.search.setText('OB')
+        self.assertFalse(window.child_picker.choices.item(0).isHidden())
+        window.child_picker.choose_first()
+        self.assertEqual(window.child_list.item(0).text(), 'Bob')
+        self.assertTrue(window.parent_box.isHidden())
+        self.assertFalse(window.child_picker.isEnabled())
+        self.assertTrue(window.editor.document().isUndoAvailable())
+        self.assertEqual(window.editor.toPlainText(), '# Alice\nHer story.')
+        window.open_linked_character(window.child_list.item(0))
+        self.assertEqual(window.current.name, 'Bob')
+        self.assertFalse(window.parent_box.isHidden())
+        self.assertTrue(window.show_parent_button.isHidden())
+        self.assertEqual(window.parent_list.item(0).text(), 'Alice')
+        self.assertEqual(window.child_list.count(), 0)
+        self.assertEqual(window.linked_list.item(0).text(), 'Alice')
+        # Navigation also works when the tree displays an age beside the name.
+        window.open_linked_character(window.parent_list.item(0))
+        self.assertEqual(window.current.name, 'Alice')
+        reopened = MainWindow(self.root, settings=self.config)
+        try:
+            self.assertEqual(reopened.child_list.item(0).text(), 'Bob')
+            reopened.open_linked_character(reopened.child_list.item(0))
+            self.assertEqual(reopened.parent_list.item(0).text(), 'Alice')
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+        window.open_linked_character(window.child_list.item(0))
+        position = window.parent_list.visualItemRect(window.parent_list.item(0)).center()
+        window.parent_list.customContextMenuRequested.emit(position)
+        menu = window.parent_list.findChild(QMenu)
+        menu.actions()[0].trigger()
+        menu.close()
+        self.assertEqual(window.parent_list.count(), 0)
+        self.assertTrue(window.parent_box.isHidden())
+        window.open_linked_character(window.linked_list.item(0))
+        self.assertEqual(window.child_list.count(), 0)
+        self.assertTrue(window.child_picker.isEnabled())
+        self.assertEqual(window.linked_list.item(0).text(), 'Bob')
+
+    def test_family_tree_nests_children_preserving_rows_selection_and_search(self):
+        window = self.window
+        alice = window.tree.topLevelItem(0)
+        bob = window.tree.topLevelItem(1)
+        window.editor.setPlainText('A story with undo history')
+        window.child_picker.choose_first()
+        self.assertEqual(window.tree.topLevelItemCount(), 1)
+        self.assertIs(alice.child(0), bob)
+        self.assertIs(window.tree.currentItem(), alice)
+        self.assertTrue(alice.isExpanded())
+        self.assertEqual(window.tree.indentation(), 10)
+        self.assertTrue(window.editor.document().isUndoAvailable())
+        window.search.setText('bob')
+        self.assertFalse(alice.isHidden())
+        self.assertFalse(bob.isHidden())
+        self.assertFalse(window.no_matches.isVisible())
+        window.open_linked_character(window.child_list.item(0))
+        self.assertIs(window.tree.currentItem(), bob)
+        window.birth_year.setText('2000')
+        self.assertEqual(bob.text(0), f'Bob — {window.year_button.year - 2000}')
+        window.change_family('Alice', False, 'parents')
+        self.assertIsNone(bob.parent())
+        self.assertEqual(window.tree.topLevelItemCount(), 2)
+        self.assertIs(window.tree.currentItem(), bob)
+
+    def test_family_tree_grandchildren_reopen_and_external_changes(self):
+        self.image('Claire.png')
+        window = self.window
+        window.refresh()
+        window.change_family('Bob', True, 'children')
+        window.open_linked_character(window.child_list.item(0))
+        window.change_family('Claire', True, 'children')
+        bob = window.tree.currentItem()
+        self.assertEqual(bob.parent().text(0), 'Alice')
+        self.assertEqual(bob.child(0).text(0), 'Claire')
+        window.search.setText('claire')
+        self.assertTrue(all(not item.isHidden() for item in window.tree_items()))
+        reopened = MainWindow(self.root, settings=self.config)
+        try:
+            alice = reopened.tree.topLevelItem(0)
+            self.assertEqual(alice.child(0).child(0).text(0), 'Claire')
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+        alice, bob_character, _ = window.characters
+        set_character_relationship(alice, bob_character, False, alice.note.read_bytes(), 'children')
+        window.refresh()
+        self.assertIsNone(bob.parent())
+        self.assertEqual(bob.child(0).text(0), 'Claire')
+        self.assertIs(window.tree.currentItem(), bob)
+
+    def test_family_tree_multiple_parents_cycles_and_missing_names_keep_all_characters(self):
+        self.image('Claire.png')
+        window = self.window
+        window.refresh()
+        window.change_family('Bob', True, 'children')
+        window.change_family('Claire', True, 'parents')
+        window.open_linked_character(window.child_list.item(0))
+        window.change_family('Claire', True, 'children')
+        window.change_family('Claire', True, 'parents')
+        claire = next(person for person in window.characters if person.name == 'Claire')
+        metadata, body = split_note_metadata(claire.note.read_text())
+        claire.note.write_text(write_relationship(metadata, 'children', ['Alice', 'Bob', 'Missing']) + body)
+        window.refresh()
+        self.assertEqual(sorted(item.text(0) for item in window.tree_items()), ['Alice', 'Bob', 'Claire'])
+        self.assertEqual(window.current.name, 'Bob')
+
+    def test_manual_parent_box_persists_per_character_and_adds_parent(self):
+        window = self.window
+        QTest.mouseClick(window.show_parent_button, Qt.MouseButton.LeftButton)
+        self.assertFalse(window.parent_box.isHidden())
+        self.assertTrue(window.show_parent_button.isHidden())
+        self.assertEqual(window.parent_list.count(), 0)
+        reopened = MainWindow(self.root, settings=self.config)
+        try:
+            self.assertFalse(reopened.parent_box.isHidden())
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+        window.tree.setCurrentItem(window.tree.topLevelItem(1))
+        self.assertTrue(window.parent_box.isHidden())
+        window.tree.setCurrentItem(window.tree.topLevelItem(0))
+        self.assertFalse(window.parent_box.isHidden())
+        window.parent_picker.choose_character(window.parent_picker.choices.item(0))
+        self.assertEqual(window.parent_list.item(0).text(), 'Bob')
+        self.assertEqual(window.child_list.count(), 0)
+        window.open_linked_character(window.parent_list.item(0))
+        self.assertEqual(window.child_list.item(0).text(), 'Alice')
+        self.assertEqual(window.parent_list.count(), 0)
+
+    def test_remove_empty_parent_box_from_list_and_restore_from_icon(self):
+        window = self.window
+        window.show_parent_button.click()
+        position = window.parent_list.viewport().rect().center()
+        window.parent_list.customContextMenuRequested.emit(position)
+        menu = window.parent_list.findChild(QMenu)
+        self.assertEqual([action.text() for action in menu.actions()], ['Remove Parent list'])
+        menu.actions()[0].trigger()
+        menu.close()
+        self.assertTrue(window.parent_box.isHidden())
+        self.assertFalse(window.show_parent_button.isHidden())
+        window.refresh()
+        self.assertTrue(window.parent_box.isHidden())
+        reopened = MainWindow(self.root, settings=self.config)
+        try:
+            self.assertTrue(reopened.parent_box.isHidden())
+            reopened.show_parent_button.click()
+            self.assertFalse(reopened.parent_box.isHidden())
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+
+    def test_remove_populated_parent_box_preserves_relationships_and_handles_failure(self):
+        window = self.window
+        window.editor.setPlainText('Alice story')
+        window.change_family('Bob', True, 'parents')
+        before = window.current.note.read_bytes()
+        bob_before = (self.folder / 'Notes/Bob.md').read_bytes()
+        position = window.parent_list.visualItemRect(window.parent_list.item(0)).center()
+        window.parent_list.customContextMenuRequested.emit(position)
+        menu = window.parent_list.findChild(QMenu)
+        self.assertEqual([action.text() for action in menu.actions() if not action.isSeparator()],
+                         ['Remove', 'Remove Parent list'])
+        menu.close()
+        with patch('character_builder.app.save_note', side_effect=ProjectError('Disk full')):
+            with patch.object(QMessageBox, 'warning') as warning:
+                window.parent_box.customContextMenuRequested.emit(window.parent_box.rect().center())
+                menu = window.parent_box.findChild(QMenu)
+                menu.actions()[0].trigger()
+                menu.close()
+                warning.assert_called_once()
+        self.assertFalse(window.parent_box.isHidden())
+        self.assertEqual(window.current.note.read_bytes(), before)
+        # The frame/header menu also removes a populated box without removing parents.
+        window.parent_box.customContextMenuRequested.emit(window.parent_box.rect().center())
+        menu = window.parent_box.findChildren(QMenu)[-1]
+        menu.actions()[0].trigger()
+        menu.close()
+        self.assertTrue(window.parent_box.isHidden())
+        self.assertEqual(read_relationship(window.note_metadata, 'parents'), ['Bob'])
+        self.assertEqual(window.editor.toPlainText(), 'Alice story')
+        self.assertEqual((self.folder / 'Notes/Bob.md').read_bytes(), bob_before)
+        window.refresh()
+        self.assertTrue(window.parent_box.isHidden())
+        reopened = MainWindow(self.root, settings=self.config)
+        try:
+            reopened.tree.setCurrentItem(reopened.tree.topLevelItem(0).child(0))
+            self.assertTrue(reopened.parent_box.isHidden())
+            reopened.show_parent_button.click()
+            self.assertEqual(reopened.parent_list.item(0).text(), 'Bob')
+            self.assertFalse(reopened.parent_box.isHidden())
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+
+    def test_family_failure_keeps_panel_and_notes_unchanged(self):
+        window = self.window
+        with patch('character_builder.project.save_note', side_effect=ProjectError('Disk full')):
+            with patch.object(QMessageBox, 'warning') as warning:
+                window.child_picker.choose_first()
+                warning.assert_called_once()
+        self.assertEqual(window.child_list.count(), 0)
+        self.assertEqual(window.current.note.read_bytes(), b'')
+        self.assertEqual((self.folder / 'Notes/Bob.md').read_bytes(), b'')
+        with patch('character_builder.app.save_note', side_effect=ProjectError('Disk full')):
+            with patch.object(QMessageBox, 'warning') as warning:
+                window.show_parent_button.click()
+                warning.assert_called_once()
+        self.assertTrue(window.parent_box.isHidden())
+        self.assertEqual(window.current.note.read_bytes(), b'')
+
     def test_search_add_reciprocal_links_persist_remove_and_preserve_editor(self):
         window = self.window
         window.editor.setPlainText('# Alice\nHer story.')
         window.birth_year.setText('0098')
-        self.assertEqual(window.link_combo.count(), 1)
-        self.assertEqual(window.link_combo.itemText(0), 'Bob')
-        self.assertEqual(window.link_combo.completer().filterMode(), Qt.MatchFlag.MatchContains)
-        window.link_combo.setEditText('ob')
-        completer = window.link_combo.completer()
-        completer.setCompletionPrefix('ob')
-        self.assertEqual(completer.completionCount(), 1)
-        window.link_combo.setEditText('Bob')
-        QTest.mouseClick(window.add_link_button, Qt.MouseButton.LeftButton)
+        picker = window.link_picker
+        self.assertEqual(picker.choices.count(), 1)
+        self.assertEqual(picker.choices.item(0).text(), 'Bob')
+        QTest.mouseMove(window.title)
+        QTest.mouseMove(picker)
+        APP.processEvents()
+        self.assertTrue(picker.popup.isVisible())
+        picker.search.setText('missing')
+        self.assertTrue(picker.choices.item(0).isHidden())
+        picker.search.setText('OB')
+        self.assertFalse(picker.choices.item(0).isHidden())
+        item = picker.choices.item(0)
+        QTest.mouseClick(picker.choices.viewport(), Qt.MouseButton.LeftButton,
+                         pos=picker.choices.visualItemRect(item).center())
         self.assertEqual(window.linked_list.item(0).text(), 'Bob')
-        self.assertFalse(window.link_combo.isEnabled())
+        self.assertFalse(picker.popup.isVisible())
+        self.assertFalse(picker.isEnabled())
         self.assertEqual(window.current.name, 'Alice')
         self.assertTrue(window.editor.document().isUndoAvailable())
         alice_note = self.folder / 'Notes/Alice.md'
@@ -197,8 +579,14 @@ class WindowTests(ProjectFixture):
         finally:
             reopened.close()
             reopened.deleteLater()
-        window.linked_list.setCurrentRow(0)
-        window.remove_link()
+        position = window.linked_list.visualItemRect(window.linked_list.item(0)).center()
+        window.linked_list.customContextMenuRequested.emit(position)
+        menu = window.linked_list.findChild(QMenu)
+        self.assertTrue(menu.isVisible())
+        self.assertEqual([action.text() for action in menu.actions()], ['Remove'])
+        menu.actions()[0].trigger()
+        menu.close()
+        self.assertTrue(window.link_picker.isEnabled())
         self.assertEqual(read_linked(split_note_metadata(alice_note.read_text())[0]), [])
         self.assertEqual(read_linked(split_note_metadata(bob_note.read_text())[0]), [])
         self.assertEqual(window.linked_list.count(), 0)
@@ -207,12 +595,13 @@ class WindowTests(ProjectFixture):
         self.image('Zoe.png')
         window = self.window
         window.refresh()
-        window.link_combo.setEditText('Zoe')
-        window.add_link()
+        window.link_picker.show_picker()
+        window.link_picker.search.setText('zo')
+        QTest.keyClick(window.link_picker.search, Qt.Key.Key_Return)
         self.assertEqual([window.tree.topLevelItem(i).text(0) for i in range(3)], ['Alice', 'Zoe', 'Bob'])
         self.assertEqual(window.current.name, 'Alice')
         window.linked_list.setCurrentRow(0)
-        window.remove_link()
+        window.change_link(window.linked_list.currentItem().text(), False)
         self.assertEqual([window.tree.topLevelItem(i).text(0) for i in range(3)], ['Alice', 'Bob', 'Zoe'])
         note = self.folder / 'Notes/Zoe.md'
         note.write_text(write_linked('', ['Alice']), encoding='utf-8')
@@ -220,12 +609,52 @@ class WindowTests(ProjectFixture):
         self.assertEqual([window.tree.topLevelItem(i).text(0) for i in range(3)], ['Alice', 'Zoe', 'Bob'])
         self.assertEqual(window.current.name, 'Alice')
 
+    def test_link_picker_scrolls_and_dismisses_outside(self):
+        picker = self.window.link_picker
+        picker.set_characters([f'Character {i:02}' for i in range(40)])
+        picker.show_picker()
+        APP.processEvents()
+        bar = picker.choices.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        bar.setValue(bar.maximum())
+        self.assertTrue(picker.choices.visualItemRect(picker.choices.item(39)).intersects(
+            picker.choices.viewport().rect()))
+        QTest.mouseMove(picker.search)
+        for _ in range(4):
+            picker.check_pointer()
+        self.assertTrue(picker.popup.isVisible())
+        QTest.mouseMove(self.window.title)
+        for _ in range(3):
+            picker.check_pointer()
+        self.assertFalse(picker.popup.isVisible())
+        self.assertFalse(picker.dismiss_timer.isActive())
+
+    def test_remove_menu_targets_clicked_name_and_ignores_empty_space(self):
+        self.image('Zoe.png')
+        window = self.window
+        window.refresh()
+        window.change_link('Bob', True)
+        window.change_link('Zoe', True)
+        window.linked_list.setCurrentRow(0)
+        position = window.linked_list.visualItemRect(window.linked_list.item(1)).center()
+        window.linked_list.customContextMenuRequested.emit(position)
+        menu = window.linked_list.findChild(QMenu)
+        menu.actions()[0].trigger()
+        menu.close()
+        self.assertEqual([window.linked_list.item(i).text()
+                          for i in range(window.linked_list.count())], ['Bob'])
+        self.assertEqual(read_linked(split_note_metadata(
+            (self.folder / 'Notes/Zoe.md').read_text())[0]), [])
+        with patch('character_builder.app.QMenu') as menu_class:
+            window.linked_list.customContextMenuRequested.emit(
+                window.linked_list.viewport().rect().bottomRight())
+            menu_class.assert_not_called()
+
     def test_link_failure_keeps_both_notes_and_panel_unchanged(self):
         window = self.window
-        window.link_combo.setEditText('Bob')
         with patch('character_builder.project.save_note', side_effect=ProjectError('Disk full')):
             with patch.object(QMessageBox, 'warning') as warning:
-                window.add_link()
+                window.link_picker.choose_character(window.link_picker.choices.item(0))
                 warning.assert_called_once()
         self.assertEqual(window.linked_list.count(), 0)
         self.assertEqual(window.current.note.read_bytes(), b'')
@@ -279,43 +708,63 @@ class WindowTests(ProjectFixture):
         self.assertEqual(self.window.birth_year.text(), '1984')
         self.assertEqual(note.read_text(), 'External edit')
 
-    def test_portrait_age_updates_with_birth_year_current_year_and_selection(self):
+    def test_tree_age_updates_with_birth_year_current_year_and_selection(self):
         self.window.set_current_year(2026)
         self.window.birth_year.setText('2000')
-        age = self.window.age
-        APP.processEvents()
-        self.assertEqual(age.text(), '26 Years Old')
-        self.assertTrue(age.isVisible())
-        self.assertGreater(age.y(), self.window.title.geometry().bottom())
+        alice = self.window.tree.topLevelItem(0)
+        bob = self.window.tree.topLevelItem(1)
+        self.assertEqual(alice.text(0), 'Alice — 26')
+        self.assertEqual(bob.text(0), 'Bob')
+        self.assertEqual(self.window.title.text(), 'Alice')
+        self.assertFalse(any(label.accessibleName() == 'Character age'
+                             for label in self.window.findChildren(QLabel)))
         calendar = self.window.year_button
         calendar.choose_year(calendar.model.index(2030 - calendar.model.first_year))
-        self.assertEqual(age.text(), '30 Years Old')
+        self.assertEqual(alice.text(0), 'Alice — 30')
         self.window.birth_year.setText('2001')
-        self.assertEqual(age.text(), '29 Years Old')
-        self.window.tree.setCurrentItem(self.window.tree.topLevelItem(1))
-        self.assertTrue(age.isHidden())
+        self.assertEqual(alice.text(0), 'Alice — 29')
+        self.window.tree.setCurrentItem(bob)
+        self.assertEqual(alice.text(0), 'Alice — 29')
         self.window.birth_year.setText('2030')
-        self.assertEqual(age.text(), '0 Years Old')
-        self.window.tree.setCurrentItem(self.window.tree.topLevelItem(0))
-        self.assertEqual(age.text(), '29 Years Old')
+        self.assertEqual(bob.text(0), 'Bob — 0')
+        self.window.set_current_year(2031)
+        self.assertEqual(alice.text(0), 'Alice — 30')
+        self.assertEqual(bob.text(0), 'Bob — 1')
+        self.window.tree.setCurrentItem(alice)
         reopened = MainWindow(self.root, settings=self.config)
         try:
-            self.assertEqual(reopened.age.text(), '29 Years Old')
+            self.assertEqual(reopened.tree.topLevelItem(0).text(0), 'Alice — 30')
+            self.assertEqual(reopened.tree.topLevelItem(1).text(0), 'Bob — 1')
         finally:
             reopened.close()
             reopened.deleteLater()
 
-    def test_portrait_age_hides_without_a_numeric_birth_year_or_character(self):
+    def test_tree_age_omitted_without_a_numeric_birth_year(self):
         self.window.set_current_year(100)
+        alice = self.window.tree.topLevelItem(0)
         self.window.birth_year.setText('-20')
-        self.assertEqual(self.window.age.text(), '120 Years Old')
+        self.assertEqual(alice.text(0), 'Alice — 120')
         for value in ('', 'Unknown', '120 BCE', '2000.5'):
             self.window.birth_year.setText(value)
-            self.assertTrue(self.window.age.isHidden())
-            self.assertEqual(self.window.age.text(), '')
+            self.assertEqual(alice.text(0), 'Alice')
         self.window.birth_year.setText('80')
         self.window.clear_character()
-        self.assertTrue(self.window.age.isHidden())
+        self.assertEqual(alice.text(0), 'Alice — 20')
+
+    def test_tree_age_refreshes_external_notes_for_unselected_characters(self):
+        self.window.set_current_year(2026)
+        bob = self.window.tree.topLevelItem(1)
+        note = self.folder / 'Notes/Bob.md'
+        note.write_text('---\nbirth_year: "2000"\n---\nBob’s story')
+        self.window.refresh()
+        self.assertEqual(bob.text(0), 'Bob — 26')
+        self.assertEqual(self.window.current.name, 'Alice')
+        note.write_text('---\nbirth_year: Unknown\n---\nBob’s story')
+        self.window.refresh()
+        self.assertEqual(bob.text(0), 'Bob')
+        note.write_bytes(b'\xff')
+        self.window.refresh()
+        self.assertEqual(bob.text(0), 'Bob')
 
     def test_calendar_hover_scroll_selection_and_persistence(self):
         from PySide6.QtCore import QPoint, QPointF
@@ -546,6 +995,27 @@ class WindowTests(ProjectFixture):
                                                  self.window.maximize_button,
                                                  self.window.close_button))
         self.assertEqual(self.window.editor.toPlainText(), 'Keep these notes')
+
+    def test_portrait_fits_panel_width_and_lower_fields_scroll_into_view(self):
+        window = self.window
+        window.resize(1000, 650)
+        APP.processEvents()
+        portrait = window.portrait
+        self.assertAlmostEqual((portrait.height() - 2) / (portrait.width() - 2), 1.4, delta=0.01)
+        initial_width = portrait.width()
+        window.outer_split.moveSplitter(window.outer_split.width() - 400, 2)
+        APP.processEvents()
+        self.assertGreater(portrait.width(), initial_width)
+        self.assertAlmostEqual((portrait.height() - 2) / (portrait.width() - 2), 1.4, delta=0.01)
+        scroll = window.right_panel
+        self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+        field = window.narrator_voice_prompt
+        self.assertGreater(field.mapTo(scroll.viewport(), field.rect().bottomLeft()).y(),
+                           scroll.viewport().height())
+        scroll.ensureWidgetVisible(field)
+        APP.processEvents()
+        self.assertTrue(scroll.viewport().rect().contains(
+            field.mapTo(scroll.viewport(), field.rect().center())))
 
     def test_panel_widths_save_on_drag_and_restore_after_reopening(self):
         self.window.outer_split.moveSplitter(310, 1)

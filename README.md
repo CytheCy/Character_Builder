@@ -46,7 +46,7 @@ Character/
       Alice.md
 ```
 
-The sidebar supports search and keyboard navigation. Supported formats come from Qt, including JPEG, PNG, WebP, BMP, and GIF (first frame). Only images directly inside the selected group are loaded; nested subfolders and vector/document formats are excluded. The character portrait appears at the top of the right panel. Portraits retain their aspect ratio and are never modified.
+The sidebar supports search and keyboard navigation. Supported formats come from Qt, including JPEG, PNG, WebP, BMP, and GIF (first frame). Only images directly inside the selected group are loaded; nested subfolders and vector/document formats are excluded. The character portrait appears at the top of the right panel and fills the available width while keeping its aspect ratio. Scroll down within the right panel to reach the lower text fields. Portrait files are never modified.
 
 Inside the selected group, the app creates a `Notes` folder and an empty UTF-8 Markdown file for each character if missing: `Nursery/Bonnie.jpeg` pairs with `Nursery/Notes/Bonnie.md`. Existing files are preserved. Two image files with the same stem in one group must be renamed to give each character its own notes. Different groups can use the same character names with separate notes. Files removed from a group never cause note deletion.
 
@@ -58,9 +58,13 @@ The top-right Lucide controls minimize, maximize/restore, and close the window. 
 
 The right panel's **Birth Year** text field belongs to the selected character and saves immediately. It is stored as a quoted `birth_year` value in YAML front matter at the start of that character's `.md` file. The notes editor shows the Markdown body separately from this metadata. Clearing the field removes the birth year; other front matter is preserved.
 
-Under **Linked**, search the drop-down for another character in the selected group, choose the character, and click **Add link** (or press Enter). The list excludes the selected character and existing links. Links save immediately to both characters' front matter as a JSON array, which is also valid YAML: `linked: ["Alice", "Bob"]`. Linking Alice to Bob also links Bob to Alice. Select a linked character and click **Remove link** to remove both ends, or double-click a name to open that character. Notes and other metadata are preserved. Linked sets appear consecutively in the left tree, including chains of links, and remain grouped after reopening the project.
+Below the relationship lists, **Last Name**, **AKA**, and **Narrator Voice Prompt** save immediately as `last_name`, `aka`, and `narrator_voice_prompt` metadata for the selected character. The voice prompt supports multiple lines. Clearing a field removes its metadata entry.
 
-The character's name appears above the Notes editor, with their age beneath it as **XX Years Old**, calculated as Current Year minus Birth Year. It updates immediately when either year changes. The age is hidden when Birth Year is empty or is not a whole number.
+Under **Linked**, hover over the **+** in the upper-right corner to open a searchable, scrollable character picker (clicking the button also works). Click a character to link immediately, or search and press Enter to choose the first match. The picker excludes the selected character and existing links. Links save immediately to both characters' front matter as a JSON array, which is also valid YAML: `linked: ["Alice", "Bob"]`. Linking Alice to Bob also links Bob to Alice. Right-click a linked name and choose **Remove** to remove both ends, or double-click a name to open that character. Notes and other metadata are preserved. Linked sets appear consecutively in the left tree, including chains of links, and remain grouped after reopening the project.
+
+The **Child** box below Linked uses the same **+** picker, double-click navigation, and right-click **Remove** action. Adding Bob as Alice's child puts Bob in Alice's Child list and Alice in Bob's **Parent** list; it does not put Alice in Bob's Child list. Children also appear directly under their parent in the character tree, indented half a tab (10 pixels) per generation. The tree updates immediately and restores this layout when reopened. Each character has one tree row; when there are multiple parents, the first parent in sidebar order determines placement. Parent appears above Child automatically when a character has parents. To add a parent directly for a character with no parents, click the group icon beside **+** in the Child header to reveal a Parent box, then use its **+** picker. The manually revealed box is remembered for that character. Right-click the Parent box header or list and choose **Remove Parent list** to hide the box; this choice is remembered and preserves the parent relationships. Use the group icon to show it again. Relationships save immediately as `children` and `parents` arrays in both characters' notes; removing from either side updates the other side and preserves Linked relationships.
+
+The character's name appears above the Notes editor. Each character’s age appears beside their name in the left character tree as **XX**, calculated as Current Year minus Birth Year. Ages update immediately when either year changes. The age is omitted when Birth Year is empty or is not a whole number.
 
 **Open folder** opens the project in your file manager. Settings are stored through Qt in your user configuration directory.
 
@@ -71,7 +75,12 @@ Hover over the calendar icon beside **Open folder** to open the current-year sel
 | Ctrl+, | Project settings |
 | Ctrl+F | Search characters |
 | Ctrl+S | Retry saving notes |
+| Ctrl++ / Ctrl+- | Enlarge / shrink note text (remembered between launches; Ctrl+= also enlarges) |
+| Ctrl+\ | Collapse repeated spaces and consecutive newlines |
+| Ctrl+/ | Remove Markdown bullet and numbered list markers |
 | F5 | Refresh project |
+
+The text cleanup shortcuts apply to selected text, or the whole note when nothing is selected. Changes autosave and can be undone with Ctrl+Z.
 
 ## Verify
 

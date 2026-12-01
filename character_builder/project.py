@@ -75,7 +75,12 @@ def split_note_metadata(text: str) -> tuple[str, str]:
 
 def read_birth_year(metadata: str) -> str:
     """Read the single-line string scalar used for birth_year."""
-    match = re.search(r'^birth_year:[ \t]*(.*)$', metadata, re.MULTILINE)
+    return read_metadata_text(metadata, 'birth_year')
+
+
+def read_metadata_text(metadata: str, field: str) -> str:
+    """Read a text scalar, including escaped newlines in quoted strings."""
+    match = re.search(rf'^{re.escape(field)}:[ \t]*(.*)$', metadata, re.MULTILINE)
     if not match:
         return ''
     value = match[1].strip()
@@ -93,18 +98,22 @@ def read_birth_year(metadata: str) -> str:
 
 
 def write_birth_year(metadata: str, year: str) -> str:
+    return write_metadata_text(metadata, 'birth_year', year)
+
+
+def write_metadata_text(metadata: str, field: str, value: str) -> str:
     """Update only our field, preserving other front matter verbatim."""
-    if year == read_birth_year(metadata):
+    if value == read_metadata_text(metadata, field):
         return metadata
     newline = '\r\n' if '\r\n' in metadata else '\n'
-    entry = f'birth_year: {json.dumps(year, ensure_ascii=False)}{newline}' if year else ''
+    entry = f'{field}: {json.dumps(value, ensure_ascii=False)}{newline}' if value else ''
     if not metadata:
         return f'---{newline}{entry}---{newline}' if entry else ''
     lines = metadata.splitlines(keepends=True)
     result = [lines[0]]
     found = False
     for line in lines[1:-1]:
-        if line.startswith('birth_year:'):
+        if line.startswith(f'{field}:'):
             if not found:
                 result.append(entry)
                 found = True
@@ -139,35 +148,52 @@ def save_note(path: Path, text: str, expected: bytes) -> bytes:
 
 def read_linked(metadata: str) -> list[str]:
     """Read the JSON flow sequence (valid YAML) written for character links."""
-    match = re.search(r'^linked:[ \t]*(.*)$', metadata, re.MULTILINE)
+    return read_relationship(metadata, 'linked')
+
+
+def read_relationship(metadata: str, field: str) -> list[str]:
+    """Read a named character list from front matter."""
+    match = re.search(rf'^{re.escape(field)}:[ \t]*(.*)$', metadata, re.MULTILINE)
     if not match:
         return []
     try:
         names = json.loads(match[1])
     except ValueError as error:
-        raise ProjectError('The linked metadata must be a JSON array of character names.') from error
+        raise ProjectError(f'The {field} metadata must be a JSON array of character names.') from error
     if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
-        raise ProjectError('The linked metadata must be a JSON array of character names.')
+        raise ProjectError(f'The {field} metadata must be a JSON array of character names.')
     return list(dict.fromkeys(names))
 
 
 def write_linked(metadata: str, names: list[str]) -> str:
     """Change only the linked field, keeping unrelated metadata intact."""
+    return write_relationship(metadata, 'linked', names)
+
+
+def write_relationship(metadata: str, field: str, names: list[str]) -> str:
+    """Change one character list while preserving unrelated metadata."""
     names = sorted(set(names), key=lambda name: (name.casefold(), name))
-    if names == read_linked(metadata):
+    if names == read_relationship(metadata, field):
         return metadata
     newline = '\r\n' if '\r\n' in metadata else '\n'
-    entry = f'linked: {json.dumps(names, ensure_ascii=False)}{newline}' if names else ''
+    entry = f'{field}: {json.dumps(names, ensure_ascii=False)}{newline}' if names else ''
     if not metadata:
         return f'---{newline}{entry}---{newline}' if entry else ''
     lines = metadata.splitlines(keepends=True)
-    body = [line for line in lines[1:-1] if not line.startswith('linked:')]
+    body = [line for line in lines[1:-1] if not line.startswith(f'{field}:')]
     return ''.join([lines[0], *body, entry, lines[-1]])
 
 
 def set_character_link(character: Character, other: Character, linked: bool,
                        expected: bytes) -> tuple[str, bytes]:
-    """Save both ends of a relationship; undo the first write if the second fails."""
+    """Save both ends of a link."""
+    return set_character_relationship(character, other, linked, expected, 'linked')
+
+
+def set_character_relationship(character: Character, other: Character, added: bool,
+                               expected: bytes, field: str) -> tuple[str, bytes]:
+    """Save both ends, reversing parent/child direction; roll back partial writes."""
+    inverse = {'linked': 'linked', 'children': 'parents', 'parents': 'children'}[field]
     if character == other:
         raise ProjectError('A character cannot link to itself.')
     original_text, original = read_note(character.note)
@@ -175,16 +201,16 @@ def set_character_link(character: Character, other: Character, linked: bool,
         raise ProjectError('This note changed outside the app. Refresh before changing links.')
     other_text, other_original = read_note(other.note)
     updates = []
-    for person, target, text, before in (
-        (character, other, original_text, original),
-        (other, character, other_text, other_original),
+    for person, target, text, before, key in (
+        (character, other, original_text, original, field),
+        (other, character, other_text, other_original, inverse),
     ):
         metadata, body = split_note_metadata(text)
-        names = read_linked(metadata)
+        names = read_relationship(metadata, key)
         names = [name for name in names if name != target.name]
-        if linked:
+        if added:
             names.append(target.name)
-        metadata = write_linked(metadata, names)
+        metadata = write_relationship(metadata, key, names)
         if metadata and not metadata.endswith('\n'):
             metadata += '\n'
         updates.append((person.note, metadata + body, before, metadata))

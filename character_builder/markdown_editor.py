@@ -401,6 +401,7 @@ class NoteEditor(QTextEdit):
     modificationChanged = Signal(bool)
     sourceEdited = Signal(int, int, int)
     documentAboutToChange = Signal()
+    fontSizeChangeRequested = Signal(int)
 
     def __init__(self):
         super().__init__()
@@ -730,7 +731,56 @@ class NoteEditor(QTextEdit):
                     break
             self.table_regions.append((delimiter.block.position(), alignment, rows))
 
+    def clean_whitespace(self):
+        self.replace_source_matches(r" {2,}|\n(?:[ \t]*\n)+",
+                                    lambda match: '\n' if match.group().startswith('\n') else ' ')
+
+    def remove_list_formatting(self):
+        self.replace_source_matches(
+            r"(?m)^([ \t]*)(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?",
+            lambda match: match.group(1))
+
+    def replace_source_matches(self, pattern, replacement):
+        """Edit selected source (or the whole note) as one undoable action."""
+        original_cursor = self.textCursor()
+        cursor = QTextCursor(original_cursor)
+        if not cursor.hasSelection():
+            cursor.select(QTextCursor.SelectionType.Document)
+        start = cursor.selectionStart()
+        source = cursor.selectedText().replace('\u2029', '\n')
+        matches = list(re.finditer(pattern, source))
+        if not matches:
+            return
+        cursor.beginEditBlock()
+        for match in reversed(matches):
+            # Qt positions count UTF-16 units, including both halves of emoji.
+            first = start + len(source[:match.start()].encode('utf-16-le')) // 2
+            last = first + len(match.group().encode('utf-16-le')) // 2
+            cursor.setPosition(first)
+            cursor.setPosition(last, QTextCursor.MoveMode.KeepAnchor)
+            cursor.insertText(replacement(match))
+        cursor.endEditBlock()
+        self.setTextCursor(original_cursor)
+
     def keyPressEvent(self, event):  # noqa: N802 (Qt API)
+        modifiers = event.modifiers()
+        if modifiers in (Qt.KeyboardModifier.ControlModifier,
+                         Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
+            if event.key() in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+                self.fontSizeChangeRequested.emit(1)
+                event.accept()
+                return
+        if modifiers == Qt.KeyboardModifier.ControlModifier:
+            actions = {
+                Qt.Key.Key_Minus: lambda: self.fontSizeChangeRequested.emit(-1),
+                Qt.Key.Key_Backslash: self.clean_whitespace,
+                Qt.Key.Key_Slash: self.remove_list_formatting,
+            }
+            action = actions.get(event.key())
+            if action is not None:
+                action()
+                event.accept()
+                return
         if (getattr(self, 'highlighter', None) is not None
                 and self.highlighter.enabled and not self.textCursor().hasSelection()
                 and self.textCursor().block().userState() in (2, 4)):

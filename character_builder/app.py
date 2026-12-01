@@ -15,14 +15,15 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
-    QAbstractItemView, QCompleter, QLabel, QLineEdit, QListView, QListWidget, QMainWindow, QMessageBox, QPushButton,
-    QSizePolicy, QSplitter, QTreeWidget,
+    QAbstractItemView, QLabel, QLineEdit, QListView, QListWidget, QMainWindow, QMenu, QMessageBox, QPushButton,
+    QPlainTextEdit, QScrollArea, QSizePolicy, QSplitter, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .project import (
     Character, ProjectError, discover, discover_groups, read_birth_year, read_note,
     linked_character_order, read_linked, save_note, set_character_link, split_note_metadata, write_birth_year,
+    read_metadata_text, write_metadata_text, read_relationship, set_character_relationship,
 )
 from .style import markdown_theme, theme_palette, theme_stylesheet
 from .markdown_editor import MarkdownHighlighter, NoteEditor
@@ -67,6 +68,97 @@ class GroupComboBox(QComboBox):
             self.pointer_inside = True
         elif self.pointer_inside:
             self.hidePopup()
+
+
+class LinkPickerButton(QPushButton):
+    characterChosen = Signal(str)
+
+    def __init__(self, parent=None, relation='link'):
+        super().__init__('+', parent)
+        self.setObjectName('linkPickerButton')
+        self.setAccessibleName('Link a character' if relation == 'link' else f'Add a {relation}')
+        self.setToolTip(self.accessibleName())
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(28, 28)
+        self.popup = QFrame(self, Qt.WindowType.Popup)
+        self.popup.setObjectName('linkPickerPopup')
+        self.popup.setAccessibleName(f'Choose a character to {relation}')
+        layout = QVBoxLayout(self.popup)
+        layout.setContentsMargins(10, 10, 10, 10)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Search characters…')
+        self.search.setAccessibleName(f'Search characters to {relation}')
+        self.choices = QListWidget()
+        self.choices.setAccessibleName(f'Characters available to {relation}')
+        self.choices.setMinimumHeight(180)
+        self.choices.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        layout.addWidget(self.search)
+        layout.addWidget(self.choices)
+        self.search.textChanged.connect(self.filter_choices)
+        self.search.returnPressed.connect(self.choose_first)
+        self.choices.itemClicked.connect(self.choose_character)
+        self.choices.itemActivated.connect(self.choose_character)
+        self.clicked.connect(self.show_picker)
+        self.dismiss_timer = QTimer(self)
+        self.dismiss_timer.setInterval(100)
+        self.dismiss_timer.timeout.connect(self.check_pointer)
+        self.outside_ticks = 0
+
+    def set_characters(self, names):
+        self.popup.hide()
+        self.dismiss_timer.stop()
+        self.search.clear()
+        self.choices.clear()
+        self.choices.addItems(names)
+
+    def filter_choices(self, text):
+        for row in range(self.choices.count()):
+            item = self.choices.item(row)
+            item.setHidden(text.casefold() not in item.text().casefold())
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.show_picker()
+
+    def show_picker(self):
+        if not self.isEnabled() or self.popup.isVisible():
+            return
+        self.search.clear()
+        self.popup.resize(280, 260)
+        position = self.mapToGlobal(QPoint(self.width() - self.popup.width(), self.height()))
+        available = self.screen().availableGeometry()
+        position.setX(max(available.left(), min(position.x(), available.right() - self.popup.width() + 1)))
+        position.setY(max(available.top(), min(position.y(), available.bottom() - self.popup.height() + 1)))
+        self.popup.move(position)
+        self.popup.show()
+        self.search.setFocus()
+        self.outside_ticks = 0
+        self.dismiss_timer.start()
+
+    def check_pointer(self):
+        if not self.popup.isVisible():
+            self.dismiss_timer.stop()
+            return
+        position = QCursor.pos()
+        inside = (self.rect().contains(self.mapFromGlobal(position)) or
+                  self.popup.rect().contains(self.popup.mapFromGlobal(position)))
+        self.outside_ticks = 0 if inside else self.outside_ticks + 1
+        if self.outside_ticks >= 3:
+            self.popup.hide()
+            self.dismiss_timer.stop()
+
+    def choose_first(self):
+        for row in range(self.choices.count()):
+            item = self.choices.item(row)
+            if not item.isHidden():
+                self.choose_character(item)
+                return
+
+    def choose_character(self, item):
+        name = item.text()
+        self.popup.hide()
+        self.dismiss_timer.stop()
+        self.characterChosen.emit(name)
 
 
 class YearModel(QAbstractListModel):
@@ -274,7 +366,7 @@ class Portrait(QFrame):
         super().__init__()
         self.setObjectName('portrait')
         self.setMinimumSize(160, 150)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.pixmap = QPixmap()
         self.message = 'Select a character to see their portrait'
 
@@ -290,13 +382,24 @@ class Portrait(QFrame):
             self.message = 'This image could not be opened.\n' + reader.errorString()
         else:
             self.message = 'Select a character to see their portrait'
+        self.update_height()
         self.update()
+
+    def update_height(self):
+        height = 150
+        if not self.pixmap.isNull():
+            height = round(max(1, self.width() - 2) * self.pixmap.height() / self.pixmap.width()) + 2
+        self.setFixedHeight(height)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update_height()
 
     def paintEvent(self, event):
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        available = self.rect().adjusted(12, 12, -12, -12)
+        available = self.rect().adjusted(1, 1, -1, -1)
         if available.isEmpty():
             return
         if self.pixmap.isNull():
@@ -453,7 +556,7 @@ class MainWindow(QMainWindow):
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
         self.tree.setRootIsDecorated(False)
-        self.tree.setIndentation(0)
+        self.tree.setIndentation(10)
         self.tree.setIconSize(QSize(34, 34))
         self.tree.setAccessibleName('Character tree')
         self.tree.currentItemChanged.connect(self.select_item)
@@ -489,10 +592,6 @@ class MainWindow(QMainWindow):
         self.title = label('Every character has a story.', 'title')
         self.title.setWordWrap(True)
         main.addWidget(self.title)
-        self.age = label('', 'muted')
-        self.age.setAccessibleName('Character age')
-        main.addWidget(self.age)
-        self.age.hide()
 
         notes_card = QFrame()
         self.notes_card = notes_card
@@ -502,6 +601,9 @@ class MainWindow(QMainWindow):
         notes.setContentsMargins(22, 15, 22, 13)
         notes.setSpacing(8)
         self.editor = NoteEditor()
+        self.note_font_size = max(6, min(96, self.settings.value('note_font_size', 15, type=int)))
+        self.editor.setStyleSheet(f'QTextEdit {{ font-size: {self.note_font_size}px; }}')
+        self.editor.fontSizeChangeRequested.connect(self.change_note_font_size)
         self.editor.set_paragraph_spacing(14)
         self.highlighter = MarkdownHighlighter(self.editor.document(), markdown_theme(self.theme), self.editor)
         self.editor.setPlaceholderText('Who are they? Start their story here…\n\nUse Markdown for headings, lists, and more.')
@@ -520,15 +622,22 @@ class MainWindow(QMainWindow):
         main.addWidget(notes_card, 1)
         self.outer_split.addWidget(content)
         self.outer_split.setStretchFactor(1, 1)
-        self.right_panel = QFrame()
+        self.right_panel = QScrollArea()
         self.right_panel.setObjectName('rightPanel')
         self.right_panel.setAccessibleName('Right panel')
         self.right_panel.setMinimumWidth(180)
         self.right_panel.setMaximumWidth(450)
-        panel_layout = QVBoxLayout(self.right_panel)
+        self.right_panel.setWidgetResizable(True)
+        self.right_panel.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.right_panel.setFrameShape(QFrame.Shape.NoFrame)
+        panel_content = QWidget()
+        panel_content.setObjectName('rightPanelContent')
+        self.right_panel.setWidget(panel_content)
+        panel_layout = QVBoxLayout(panel_content)
+        panel_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         panel_layout.setContentsMargins(20, 26, 20, 20)
         self.portrait = Portrait()
-        panel_layout.addWidget(self.portrait, 1)
+        panel_layout.addWidget(self.portrait)
         panel_layout.addSpacing(15)
         birth_year_label = label('Birth Year', 'sectionTitle')
         self.birth_year = QLineEdit()
@@ -537,35 +646,83 @@ class MainWindow(QMainWindow):
         self.birth_year.textChanged.connect(self.text_changed)
         panel_layout.addWidget(birth_year_label)
         panel_layout.addWidget(self.birth_year)
-        linked_label = label('Linked', 'sectionTitle')
-        self.link_combo = QComboBox()
-        self.link_combo.setEditable(True)
-        self.link_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.link_combo.setMinimumWidth(0)
-        self.link_combo.setAccessibleName('Search characters to link')
-        self.link_combo.lineEdit().setPlaceholderText('Search characters…')
-        self.link_combo.completer().setFilterMode(Qt.MatchFlag.MatchContains)
-        self.link_combo.completer().setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        self.link_combo.completer().setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
-        linked_label.setBuddy(self.link_combo)
-        self.add_link_button = QPushButton('Add link')
-        self.add_link_button.clicked.connect(self.add_link)
-        self.link_combo.lineEdit().returnPressed.connect(self.add_link)
+        linked_box = QFrame()
+        linked_box.setObjectName('linkedBox')
+        linked_layout = QVBoxLayout(linked_box)
+        linked_layout.setContentsMargins(10, 8, 10, 10)
+        linked_header = QHBoxLayout()
+        linked_header.addWidget(label('Linked', 'sectionTitle'))
+        linked_header.addStretch()
+        self.link_picker = LinkPickerButton()
+        self.link_picker.characterChosen.connect(lambda name: self.change_link(name, True))
+        linked_header.addWidget(self.link_picker)
+        linked_layout.addLayout(linked_header)
         self.linked_list = QListWidget()
         self.linked_list.setAccessibleName('Linked characters')
         self.linked_list.setMaximumHeight(220)
-        self.remove_link_button = QPushButton('Remove link')
-        self.remove_link_button.setEnabled(False)
-        self.remove_link_button.clicked.connect(self.remove_link)
-        self.linked_list.itemSelectionChanged.connect(
-            lambda: self.remove_link_button.setEnabled(bool(self.linked_list.selectedItems())))
+        self.linked_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.linked_list.customContextMenuRequested.connect(self.show_link_menu)
         self.linked_list.itemDoubleClicked.connect(self.open_linked_character)
+        linked_layout.addWidget(self.linked_list)
         panel_layout.addSpacing(20)
-        panel_layout.addWidget(linked_label)
-        panel_layout.addWidget(self.link_combo)
-        panel_layout.addWidget(self.add_link_button)
-        panel_layout.addWidget(self.linked_list)
-        panel_layout.addWidget(self.remove_link_button)
+        panel_layout.addWidget(linked_box)
+        self.family_controls = {}
+        for field, title in (('parents', 'Parent'), ('children', 'Child')):
+            box = QFrame()
+            box.setObjectName(f'{field}Box')
+            layout = QVBoxLayout(box)
+            layout.setContentsMargins(10, 8, 10, 10)
+            header = QHBoxLayout()
+            header.addWidget(label(title, 'sectionTitle'))
+            header.addStretch()
+            if field == 'children':
+                self.show_parent_button = QPushButton()
+                self.show_parent_button.setObjectName('showParentButton')
+                self.show_parent_button.setFixedSize(28, 28)
+                self.show_parent_button.setIconSize(QSize(24, 24))
+                self.show_parent_button.setAccessibleName('Add Parent list')
+                self.show_parent_button.setToolTip('Add Parent list')
+                self.show_parent_button.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.show_parent_button.clicked.connect(self.show_parent_box)
+                header.addWidget(self.show_parent_button)
+            picker = LinkPickerButton(relation=title.lower())
+            picker.characterChosen.connect(
+                lambda name, key=field: self.change_family(name, True, key))
+            header.addWidget(picker)
+            layout.addLayout(header)
+            names = QListWidget()
+            names.setAccessibleName(f'{title} characters')
+            names.setMaximumHeight(220)
+            names.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            names.customContextMenuRequested.connect(
+                lambda position, key=field: self.show_family_menu(position, key))
+            names.itemDoubleClicked.connect(self.open_linked_character)
+            layout.addWidget(names)
+            panel_layout.addWidget(box)
+            self.family_controls[field] = (box, picker, names)
+        self.parent_box, self.parent_picker, self.parent_list = self.family_controls['parents']
+        self.child_box, self.child_picker, self.child_list = self.family_controls['children']
+        self.parent_box.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.parent_box.customContextMenuRequested.connect(self.show_parent_box_menu)
+        self.parent_box.hide()
+        self.last_name = QLineEdit()
+        self.aka = QLineEdit()
+        self.narrator_voice_prompt = QPlainTextEdit()
+        self.narrator_voice_prompt.setFixedHeight(90)
+        self.narrator_voice_prompt.setTabChangesFocus(True)
+        self.metadata_fields = {
+            'last_name': self.last_name,
+            'aka': self.aka,
+            'narrator_voice_prompt': self.narrator_voice_prompt,
+        }
+        for title, field in zip(('Last Name', 'AKA', 'Narrator Voice Prompt'),
+                                self.metadata_fields.values()):
+            field_label = label(title, 'sectionTitle')
+            field_label.setBuddy(field)
+            field.setAccessibleName(title)
+            field.textChanged.connect(self.text_changed)
+            panel_layout.addWidget(field_label)
+            panel_layout.addWidget(field)
         self.outer_split.addWidget(self.right_panel)
         self.outer_split.setSizes([285, 675, 260])
         self._enable_notes(False)
@@ -594,6 +751,10 @@ class MainWindow(QMainWindow):
             pixmap = QPixmap()
             pixmap.loadFromData(source.replace('currentColor', color).encode(), 'SVG')
             control.setIcon(QIcon(pixmap))
+        source = (Path(__file__).parent / 'icons' / 'user-round-group.svg').read_text()
+        pixmap = QPixmap()
+        pixmap.loadFromData(source.replace('currentColor', color).encode(), 'SVG')
+        self.show_parent_button.setIcon(QIcon(pixmap))
 
     def _shortcuts(self):
         for sequence, action in [('Ctrl+S', lambda: self.save_current()),
@@ -602,12 +763,26 @@ class MainWindow(QMainWindow):
             shortcut = QShortcut(QKeySequence(sequence), self)
             shortcut.activated.connect(action)
 
+    def change_note_font_size(self, delta: int):
+        self.note_font_size = max(6, min(96, self.note_font_size + delta))
+        self.editor.setStyleSheet(f'QTextEdit {{ font-size: {self.note_font_size}px; }}')
+        self.editor.setTabStopDistance(self.editor.fontMetrics().horizontalAdvance(' ') * 4)
+        self.highlighter.rehighlight()
+        self.editor.schedule_code_panel_update(full=True)
+        self.settings.setValue('note_font_size', self.note_font_size)
+        self.settings.sync()
+
     def _enable_notes(self, enabled: bool):
         self.editor.setEnabled(enabled)
         self.birth_year.setEnabled(enabled)
-        self.link_combo.setEnabled(enabled and self.link_combo.count() > 0)
-        self.add_link_button.setEnabled(self.link_combo.isEnabled())
+        for field in self.metadata_fields.values():
+            field.setEnabled(enabled)
+        self.link_picker.setEnabled(enabled and self.link_picker.choices.count() > 0)
         self.linked_list.setEnabled(enabled)
+        for box, picker, names in self.family_controls.values():
+            picker.setEnabled(enabled and picker.choices.count() > 0)
+            names.setEnabled(enabled)
+        self.show_parent_button.setEnabled(enabled)
 
     def open_project(self, folder: Path) -> bool:
         if not self.save_current():
@@ -690,6 +865,8 @@ class MainWindow(QMainWindow):
             if character.image == selected:
                 selected_item = item
         self.tree.blockSignals(False)
+        self.reorder_linked_tree()
+        self.update_age()
         self.filter_tree(self.search.text())
         target = selected_item or (self.tree.topLevelItem(0) if self.characters else None)
         if target:
@@ -731,25 +908,66 @@ class MainWindow(QMainWindow):
         self.watch_project()
 
         self.reorder_linked_tree()
+        self.update_age()
         self.update_link_controls()
 
     def reorder_linked_tree(self):
         """Move existing rows so selection and the editor's undo history survive."""
         selected = self.tree.currentItem()
         self.tree.blockSignals(True)
-        items = {}
+        items = {item.data(0, Qt.ItemDataRole.UserRole).name: item for item in self.tree_items()}
+        for item in items.values():
+            item.takeChildren()
         while self.tree.topLevelItemCount():
-            item = self.tree.takeTopLevelItem(0)
-            items[item.data(0, Qt.ItemDataRole.UserRole).name] = item
-        for character in linked_character_order(self.characters):
-            self.tree.addTopLevelItem(items[character.name])
+            self.tree.takeTopLevelItem(0)
+        ordered = linked_character_order(self.characters)
+        children = {name: set() for name in items}
+        for character in ordered:
+            try:
+                metadata, _ = split_note_metadata(read_note(character.note)[0])
+            except (OSError, UnicodeError):
+                continue
+            for field in ('children', 'parents'):
+                try:
+                    names = read_relationship(metadata, field)
+                except ProjectError:
+                    continue
+                for name in names:
+                    if name in items and name != character.name:
+                        parent, child = (character.name, name) if field == 'children' else (name, character.name)
+                        children[parent].add(child)
+        # Keep one row per character, using the first parent in sidebar order.
+        # Skip edges that would create a cycle in imported family metadata.
+        parents = {}
+        for character in ordered:
+            for child in sorted(children[character.name]):
+                ancestor = character.name
+                while ancestor in parents and ancestor != child:
+                    ancestor = parents[ancestor]
+                if child not in parents and ancestor != child:
+                    parents[child] = character.name
+        for character in ordered:
+            item = items[character.name]
+            if character.name in parents:
+                items[parents[character.name]].addChild(item)
+            else:
+                self.tree.addTopLevelItem(item)
+        self.tree.expandAll()
         self.tree.setCurrentItem(selected)
         self.tree.blockSignals(False)
         self.filter_tree(self.search.text())
 
+    def tree_items(self):
+        """Walk every character row, including nested descendants."""
+        pending = [self.tree.topLevelItem(i) for i in reversed(range(self.tree.topLevelItemCount()))]
+        while pending:
+            item = pending.pop()
+            yield item
+            pending.extend(item.child(i) for i in reversed(range(item.childCount())))
+
     def update_link_controls(self):
         self.linked_list.clear()
-        self.link_combo.clear()
+        candidates = []
         names = []
         error_text = ''
         if self.current:
@@ -760,21 +978,103 @@ class MainWindow(QMainWindow):
             self.linked_list.addItems(names)
             for character in self.characters:
                 if character != self.current and character.name not in names:
-                    self.link_combo.addItem(character.name)
-        self.link_combo.setCurrentIndex(-1)
-        enabled = bool(self.current and self.link_combo.count() and not error_text)
-        self.link_combo.setEnabled(enabled)
-        self.add_link_button.setEnabled(enabled)
-        self.linked_list.setToolTip(error_text or 'Double-click a linked character to open it.')
+                    candidates.append(character.name)
+        self.link_picker.set_characters(candidates)
+        self.link_picker.setEnabled(bool(self.current and candidates and not error_text))
+        self.linked_list.setToolTip(error_text or 'Double-click to open; right-click to remove a link.')
+        self.update_family_controls()
 
-    def add_link(self):
-        name = self.link_combo.currentText().strip()
-        self.change_link(name, True)
+    def update_family_controls(self):
+        for field, (box, picker, names_list) in self.family_controls.items():
+            names_list.clear()
+            names, error_text = [], ''
+            if self.current:
+                try:
+                    names = read_relationship(self.note_metadata, field)
+                except ProjectError as error:
+                    error_text = str(error)
+            names_list.addItems(names)
+            candidates = [person.name for person in self.characters
+                          if self.current and person != self.current and person.name not in names]
+            picker.set_characters(candidates)
+            picker.setEnabled(bool(self.current and candidates and not error_text))
+            names_list.setToolTip(error_text or 'Double-click to open; right-click to remove.')
+            if field == 'parents':
+                preference = read_metadata_text(self.note_metadata, 'show_parents')
+                visible = bool(self.current and preference != 'false' and
+                               (names or error_text or preference == 'true'))
+                box.setVisible(visible)
+                self.show_parent_button.setVisible(not visible)
+        self.show_parent_button.setEnabled(bool(self.current))
 
-    def remove_link(self):
-        item = self.linked_list.currentItem()
-        if item:
-            self.change_link(item.text(), False)
+    def show_parent_box_menu(self, position):
+        if not self.current:
+            return
+        menu = QMenu(self.parent_box)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.addAction('Remove Parent list', lambda: self.set_parent_box_visible(False))
+        menu.popup(self.parent_box.mapToGlobal(position))
+
+    def show_parent_box(self):
+        self.set_parent_box_visible(True)
+
+    def set_parent_box_visible(self, visible: bool):
+        if not self.current or not self.save_current():
+            return
+        metadata = write_metadata_text(self.note_metadata, 'show_parents', 'true' if visible else 'false')
+        try:
+            original = save_note(self.current.note, metadata + self.editor.toPlainText(), self.original)
+        except (OSError, ProjectError) as error:
+            QMessageBox.warning(self, 'Could not update Parent list', str(error))
+            return
+        self.note_metadata, self.original = metadata, original
+        self.update_family_controls()
+
+    def show_family_menu(self, position, field):
+        names = self.family_controls[field][2]
+        item = names.itemAt(position)
+        if not self.current or (item is None and field != 'parents'):
+            return
+        menu = QMenu(names)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        if item is not None:
+            names.setCurrentItem(item)
+            name = item.text()
+            menu.addAction('Remove', lambda: self.change_family(name, False, field))
+        if field == 'parents':
+            if item is not None:
+                menu.addSeparator()
+            menu.addAction('Remove Parent list', lambda: self.set_parent_box_visible(False))
+        menu.popup(names.viewport().mapToGlobal(position))
+
+    def change_family(self, name: str, added: bool, field: str):
+        if not self.current:
+            return
+        other = next((person for person in self.characters if person.name == name), None)
+        if not other or other == self.current or not self.save_current():
+            return
+        try:
+            metadata, original = set_character_relationship(
+                self.current, other, added, self.original, field)
+        except (OSError, UnicodeError, ProjectError) as error:
+            QMessageBox.warning(self, 'Could not update family characters', str(error))
+            return
+        self.note_metadata, self.original = metadata, original
+        self.save_status.setText('✓ All changes saved')
+        self.save_status.setToolTip('')
+        self.update_family_controls()
+        self.reorder_linked_tree()
+
+    def show_link_menu(self, position):
+        item = self.linked_list.itemAt(position)
+        if item is None:
+            return
+        self.linked_list.setCurrentItem(item)
+        name = item.text()
+        menu = QMenu(self.linked_list)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.addAction('Remove', lambda: self.change_link(name, False))
+        menu.popup(self.linked_list.viewport().mapToGlobal(position))
 
     def change_link(self, name: str, linked: bool):
         if not self.current:
@@ -796,11 +1096,15 @@ class MainWindow(QMainWindow):
         self.reorder_linked_tree()
 
     def open_linked_character(self, linked_item):
-        for index in range(self.tree.topLevelItemCount()):
-            item = self.tree.topLevelItem(index)
-            if item.text(0) == linked_item.text():
+        for item in self.tree_items():
+            if item.data(0, Qt.ItemDataRole.UserRole).name == linked_item.text():
                 self.search.clear()
+                ancestor = item.parent()
+                while ancestor:
+                    ancestor.setExpanded(True)
+                    ancestor = ancestor.parent()
                 self.tree.setCurrentItem(item)
+                self.tree.scrollToItem(item)
                 return
 
     @staticmethod
@@ -816,11 +1120,15 @@ class MainWindow(QMainWindow):
 
     def filter_tree(self, text: str):
         visible = 0
-        for i in range(self.tree.topLevelItemCount()):
-            item = self.tree.topLevelItem(i)
-            hidden = text.casefold() not in item.text(0).casefold()
+        for item in reversed(list(self.tree_items())):
+            character = item.data(0, Qt.ItemDataRole.UserRole)
+            matched = text.casefold() in character.name.casefold()
+            descendant_visible = any(not item.child(i).isHidden() for i in range(item.childCount()))
+            hidden = not (matched or descendant_visible)
             item.setHidden(hidden)
-            visible += not hidden
+            if text and descendant_visible:
+                item.setExpanded(True)
+            visible += matched
         self.no_matches.setVisible(bool(text) and not visible)
 
     def select_item(self, item, previous):
@@ -845,11 +1153,17 @@ class MainWindow(QMainWindow):
         self.loading = True
         self.note_metadata, text = split_note_metadata(text)
         self.birth_year.setText(read_birth_year(self.note_metadata))
+        for key, field in self.metadata_fields.items():
+            value = read_metadata_text(self.note_metadata, key)
+            if isinstance(field, QPlainTextEdit):
+                field.setPlainText(value)
+            else:
+                field.setText(value)
         self.editor.setPlainText(text)
         self.loading = False
         self.dirty = False
         self.title.setText(character.name)
-        self.update_age()
+        self.update_age(current_only=True)
         self.subtitle.hide()
         self.save_status.setText('✓ All changes saved')
         self.save_status.setToolTip('')
@@ -865,17 +1179,18 @@ class MainWindow(QMainWindow):
         self.loading = True
         self.note_metadata = ''
         self.birth_year.clear()
+        for field in self.metadata_fields.values():
+            field.clear()
         self.editor.clear()
         self.loading = False
         self.dirty = False
-        self.update_age()
         self.portrait.load(None)
         self._enable_notes(False)
         self.update_link_controls()
         self.save_status.setText('Ready')
 
     def text_changed(self):
-        self.update_age()
+        self.update_age(current_only=True)
         words = len(self.editor.toPlainText().split())
         self.word_count.setText(f'{words} word' + ('' if words == 1 else 's'))
         if not self.loading and self.current:
@@ -883,23 +1198,35 @@ class MainWindow(QMainWindow):
             self.save_status.setText('Saving…')
             self.save_current(interactive=False)
 
-    def update_age(self):
-        text = ''
-        if self.current:
+    def update_age(self, current_only: bool = False):
+        if self.loading:
+            return
+        for item in self.tree_items():
+            character = item.data(0, Qt.ItemDataRole.UserRole)
+            if current_only and character != self.current:
+                continue
+            text = character.name
             try:
-                birth_year = int(self.birth_year.text().strip())
-            except ValueError:
+                if character == self.current:
+                    year = self.birth_year.text()
+                else:
+                    metadata, _ = split_note_metadata(read_note(character.note)[0])
+                    year = read_birth_year(metadata)
+                birth_year = int(year.strip())
+            except (OSError, UnicodeError, ValueError):
                 pass
             else:
-                text = f'{self.year_button.year - birth_year} Years Old'
-        self.age.setText(text)
-        self.age.setVisible(bool(text))
+                text += f' — {self.year_button.year - birth_year}'
+            item.setText(0, text)
 
     def save_current(self, interactive: bool = True) -> bool:
         if not self.dirty or not self.current:
             return True
         try:
             metadata = write_birth_year(self.note_metadata, self.birth_year.text())
+            for key, field in self.metadata_fields.items():
+                value = field.toPlainText() if isinstance(field, QPlainTextEdit) else field.text()
+                metadata = write_metadata_text(metadata, key, value)
             if metadata and not metadata.endswith('\n'):
                 metadata += '\n'
             self.original = save_note(self.current.note, metadata + self.editor.toPlainText(), self.original)
