@@ -3,9 +3,15 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+import shutil
 
 from PySide6.QtCore import QIODevice, QSaveFile
 from PySide6.QtGui import QImageReader
+
+
+TEMPLATE_SOURCE = Path('/home/cport/MEGA/Character/Nursery/Character Template.md')
+TEMPLATE_NAME = 'Character Template.md'
+ALT_PICTURES = 'Alt Pictures'
 
 
 class ProjectError(Exception):
@@ -22,6 +28,57 @@ class Character:
         return self.image.stem
 
 
+def image_extensions() -> set[str]:
+    return {'.' + bytes(f).decode().lower() for f in QImageReader.supportedImageFormats()} - {
+        '.pdf', '.svg', '.svgz'}
+
+
+def ensure_alt_pictures(folder: Path) -> Path:
+    destination = folder / ALT_PICTURES
+    destination.mkdir(exist_ok=True)
+    return destination
+
+
+def alternate_pictures(character: Character) -> list[Path]:
+    folder = character.image.parent / ALT_PICTURES
+    if not folder.is_dir():
+        return []
+    pattern = re.compile(re.escape(character.name) + r'([0-9]{2,})$')
+    formats = image_extensions()
+    pictures = []
+    for path in folder.iterdir():
+        match = pattern.fullmatch(path.stem)
+        if path.is_file() and path.suffix.lower() in formats and match:
+            pictures.append((int(match[1]), path.name, path))
+    return [path for _, _, path in sorted(pictures)]
+
+
+def add_alternate_picture(character: Character, source: Path) -> Path:
+    """Copy a readable portrait to an unused numbered name, preserving the source."""
+    if source.suffix.lower() not in image_extensions() or QImageReader(str(source)).read().isNull():
+        raise ProjectError('Choose a supported, readable image file.')
+    folder = ensure_alt_pictures(character.image.parent)
+    number = 1
+    while True:
+        stem = f'{character.name}{number:02d}'
+        if any(path.stem.casefold() == stem.casefold() for path in folder.iterdir()):
+            number += 1
+            continue
+        destination = folder / (stem + source.suffix.lower())
+        try:
+            output = destination.open('xb')
+        except FileExistsError:
+            number += 1
+            continue
+        try:
+            with output, source.open('rb') as original:
+                shutil.copyfileobj(original, output)
+        except OSError:
+            destination.unlink()
+            raise
+        return destination
+
+
 def discover_groups(folder: Path) -> list[Path]:
     """Each immediate subfolder is a group; ignore hidden and legacy Notes folders."""
     if not folder.is_dir():
@@ -31,13 +88,28 @@ def discover_groups(folder: Path) -> list[Path]:
                   key=lambda p: (p.name.casefold(), p.name))
 
 
+def ensure_group_template(folder: Path) -> Path:
+    """Seed a missing group template, preserving existing local edits verbatim."""
+    template = folder / TEMPLATE_NAME
+    if template.is_file():
+        return template
+    if template.exists():
+        raise ProjectError(f'The template path is not a file:\n{template}')
+    data = TEMPLATE_SOURCE.read_bytes()
+    try:
+        with template.open('xb') as file:
+            file.write(data)
+    except FileExistsError:
+        if not template.is_file():
+            raise ProjectError(f'The template path is not a file:\n{template}')
+    return template
+
+
 def discover(folder: Path) -> list[Character]:
     """Scan direct children only. Never traverse Notes or modify existing notes."""
     if not folder.is_dir():
         raise ProjectError(f"The project folder does not exist:\n{folder}")
-    formats = {'.' + bytes(f).decode().lower() for f in QImageReader.supportedImageFormats()}
-    # PDF/SVG are documents rather than character portraits.
-    formats -= {'.pdf', '.svg', '.svgz'}
+    formats = image_extensions()
     images = sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in formats),
                     key=lambda p: (p.stem.casefold(), p.name))
     stems: set[str] = set()
@@ -45,13 +117,20 @@ def discover(folder: Path) -> list[Character]:
         if image.stem in stems:
             raise ProjectError(f'Two images are named "{image.stem}". Rename one so each portrait has its own Markdown file.')
         stems.add(image.stem)
+    template = ensure_group_template(folder)
+    ensure_alt_pictures(folder)
     notes = folder / 'Notes'
     notes.mkdir(exist_ok=True)
     characters = [Character(image, notes / f'{image.stem}.md') for image in images]
+    template_data = None
     for character in characters:
+        if character.note.is_file():
+            continue
+        if template_data is None:
+            template_data = template.read_bytes()
         try:
-            with character.note.open('x', encoding='utf-8'):
-                pass
+            with character.note.open('xb') as file:
+                file.write(template_data)
         except FileExistsError:
             if not character.note.is_file():
                 raise ProjectError(f'The note path is not a file:\n{character.note}')
@@ -192,7 +271,7 @@ def set_character_link(character: Character, other: Character, linked: bool,
 
 def set_character_relationship(character: Character, other: Character, added: bool,
                                expected: bytes, field: str) -> tuple[str, bytes]:
-    """Save both ends, reversing parent/child direction; roll back partial writes."""
+    """Save reciprocal relationships and co-parent links; roll back partial writes."""
     inverse = {'linked': 'linked', 'children': 'parents', 'parents': 'children'}[field]
     if character == other:
         raise ProjectError('A character cannot link to itself.')
@@ -200,7 +279,7 @@ def set_character_relationship(character: Character, other: Character, added: bo
     if original != expected:
         raise ProjectError('This note changed outside the app. Refresh before changing links.')
     other_text, other_original = read_note(other.note)
-    updates = []
+    updates = {}
     for person, target, text, before, key in (
         (character, other, original_text, original, field),
         (other, character, other_text, other_original, inverse),
@@ -213,10 +292,33 @@ def set_character_relationship(character: Character, other: Character, added: bo
         metadata = write_relationship(metadata, key, names)
         if metadata and not metadata.endswith('\n'):
             metadata += '\n'
-        updates.append((person.note, metadata + body, before, metadata))
+        updates[person.note] = (metadata + body, before, metadata)
+    if added and field in ('parents', 'children'):
+        child = other if field == 'children' else character
+        parent = character if field == 'children' else other
+        child_metadata = updates[child.note][2]
+        # Only existing characters in this group can become co-parent links.
+        formats = image_extensions()
+        available = {image.stem: Character(image, parent.note.parent / f'{image.stem}.md')
+                     for image in parent.image.parent.iterdir()
+                     if image.is_file() and image.suffix.lower() in formats}
+        co_parents = [available[name] for name in read_relationship(child_metadata, 'parents')
+                      if name in available and name != child.name]
+        for person in co_parents if len(co_parents) > 1 else []:
+            if person.note in updates:
+                text, before, _ = updates[person.note]
+            else:
+                text, before = read_note(person.note)
+            metadata, body = split_note_metadata(text)
+            names = read_linked(metadata)
+            names.extend(other_parent.name for other_parent in co_parents if other_parent != person)
+            metadata = write_linked(metadata, names)
+            if metadata and not metadata.endswith('\n'):
+                metadata += '\n'
+            updates[person.note] = (metadata + body, before, metadata)
     written = []
     try:
-        for path, text, before, metadata in updates:
+        for path, (text, before, metadata) in updates.items():
             after = save_note(path, text, before)
             written.append((path, before, after))
     except (OSError, ProjectError) as error:
@@ -225,9 +327,9 @@ def set_character_relationship(character: Character, other: Character, added: bo
                 save_note(path, before.decode('utf-8'), after)
             except (OSError, ProjectError) as rollback_error:
                 raise ProjectError(f'{error}\nCould not restore {path}: {rollback_error}\n'
-                                   'Refresh and check both characters’ links.') from error
+                                   'Refresh and check the affected characters’ links.') from error
         raise
-    return updates[0][3], written[0][2]
+    return updates[character.note][2], written[0][2]
 
 
 def linked_character_order(characters: list[Character]) -> list[Character]:

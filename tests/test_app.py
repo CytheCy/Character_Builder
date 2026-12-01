@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtGui import QColor, QImage, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMenu, QMessageBox
@@ -17,6 +17,7 @@ from character_builder.project import (
     linked_character_order, read_linked, set_character_link, split_note_metadata,
     read_metadata_text, write_birth_year, write_linked, read_relationship,
     write_relationship, set_character_relationship,
+    alternate_pictures, add_alternate_picture,
 )
 from character_builder.style import STYLE
 
@@ -30,6 +31,11 @@ class ProjectFixture(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.folder = Path(self.temp.name)
+        self.template_source = self.folder / 'default-template.md'
+        self.template_source.write_bytes(b'')
+        template_patch = patch('character_builder.project.TEMPLATE_SOURCE', self.template_source)
+        template_patch.start()
+        self.addCleanup(template_patch.stop)
 
     def image(self, name='Alice.png'):
         image = QImage(100, 140, QImage.Format.Format_RGB32)
@@ -38,6 +44,33 @@ class ProjectFixture(unittest.TestCase):
 
 
 class ProjectTests(ProjectFixture):
+    def test_alternate_import_numbers_across_formats_and_preserves_sources(self):
+        self.image('Mary.jpg')
+        self.image('source.png')
+        character = next(c for c in discover(self.folder) if c.name == 'Mary')
+        source = self.folder / 'source.png'
+        before = source.read_bytes()
+        first = add_alternate_picture(character, source)
+        self.assertEqual(first.name, 'Mary01.png')
+        first.rename(first.with_suffix('.jpg'))
+        second = add_alternate_picture(character, source)
+        self.assertEqual(second.name, 'Mary02.png')
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(second.read_bytes(), before)
+        (second.parent / 'Maryland01.png').write_bytes(before)
+        (second.parent / 'Mary03.txt').write_text('ignored')
+        self.assertEqual([p.name for p in alternate_pictures(character)], ['Mary01.jpg', 'Mary02.png'])
+        self.assertEqual([c.name for c in discover(self.folder)], ['Mary', 'source'])
+
+    def test_invalid_alternate_import_leaves_folder_unchanged(self):
+        self.image()
+        character = discover(self.folder)[0]
+        source = self.folder / 'broken.png'
+        source.write_bytes(b'not an image')
+        with self.assertRaises(ProjectError):
+            add_alternate_picture(character, source)
+        self.assertEqual(list((self.folder / 'Alt Pictures').iterdir()), [])
+
     def test_link_metadata_preserves_unicode_other_fields_and_line_endings(self):
         metadata = '---\r\n# Keep this\r\nbirth_year: "0098"\r\ntags: [hero]\r\n---\r\n'
         names = ['Zoë', 'A "quote"', '雪']
@@ -89,6 +122,28 @@ class ProjectTests(ProjectFixture):
         set_character_relationship(bob, alice, False, bob.note.read_bytes(), 'parents')
         self.assertEqual(read_relationship(split_note_metadata(alice.note.read_text())[0], 'children'), [])
         self.assertEqual(read_relationship(split_note_metadata(bob.note.read_text())[0], 'parents'), ['Claire'])
+
+    def test_shared_child_links_parents_from_either_direction_and_rolls_back(self):
+        for name in ('Alice', 'Bob', 'Claire'):
+            self.image(f'{name}.png')
+        alice, bob, claire = discover(self.folder)
+        set_character_relationship(alice, bob, True, alice.note.read_bytes(), 'children')
+        before = {person.note: person.note.read_bytes() for person in (alice, bob, claire)}
+
+        def fail_co_parent(path, text, expected):
+            if path == alice.note:
+                raise ProjectError('Disk full')
+            return save_note(path, text, expected)
+
+        with patch('character_builder.project.save_note', side_effect=fail_co_parent):
+            with self.assertRaises(ProjectError):
+                set_character_relationship(bob, claire, True, bob.note.read_bytes(), 'parents')
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        set_character_relationship(bob, claire, True, bob.note.read_bytes(), 'parents')
+        for person, partner in ((alice, claire), (claire, alice)):
+            self.assertEqual(read_linked(split_note_metadata(person.note.read_text())[0]), [partner.name])
+        set_character_relationship(bob, claire, False, bob.note.read_bytes(), 'parents')
+        self.assertEqual(read_linked(split_note_metadata(alice.note.read_text())[0]), ['Claire'])
 
     def test_family_failure_conflict_and_invalid_metadata_preserve_notes(self):
         self.image('Alice.png')
@@ -167,6 +222,41 @@ class ProjectTests(ProjectFixture):
         self.assertEqual(discover(self.folder), [])
         self.assertTrue((self.folder / 'Notes').is_dir())
 
+    def test_new_notes_copy_template_bytes_and_preserve_existing_notes(self):
+        contents = '# Notes\r\n\r\n# Traits\r\n雪 🌿'.encode('utf-8')
+        self.template_source.write_bytes(contents)
+        self.image('Alice.png')
+        discover(self.folder)
+        template = self.folder / 'Character Template.md'
+        self.assertEqual(template.read_bytes(), contents)
+        self.assertEqual((self.folder / 'Notes/Alice.md').read_bytes(), contents)
+        updated = b'# Group-specific template\n'
+        template.write_bytes(updated)
+        self.image('Bob.png')
+        discover(self.folder)
+        self.assertEqual(template.read_bytes(), updated)
+        self.assertEqual((self.folder / 'Notes/Alice.md').read_bytes(), contents)
+        self.assertEqual((self.folder / 'Notes/Bob.md').read_bytes(), updated)
+
+    def test_existing_empty_template_and_note_are_preserved_without_source(self):
+        self.template_source.unlink()
+        (self.folder / 'Character Template.md').write_bytes(b'')
+        self.image()
+        notes = self.folder / 'Notes'
+        notes.mkdir()
+        (notes / 'Alice.md').write_bytes(b'')
+        discover(self.folder)
+        self.assertEqual((notes / 'Alice.md').read_bytes(), b'')
+        self.assertEqual((self.folder / 'Character Template.md').read_bytes(), b'')
+
+    def test_missing_template_source_does_not_create_blank_template_or_note(self):
+        self.template_source.unlink()
+        self.image()
+        with self.assertRaises(FileNotFoundError):
+            discover(self.folder)
+        self.assertFalse((self.folder / 'Character Template.md').exists())
+        self.assertFalse((self.folder / 'Notes/Alice.md').exists())
+
     def test_same_stem_rejected_before_notes_created(self):
         self.image('Alice.png')
         self.image('Alice.jpg')
@@ -213,6 +303,53 @@ class WindowTests(ProjectFixture):
         self.window.close()
         self.window.deleteLater()
         APP.processEvents()
+
+    def test_open_project_creates_alt_folders_in_every_group(self):
+        other = self.root / 'Other'
+        other.mkdir()
+        self.assertTrue(self.window.open_project(self.root))
+        for group in (self.folder, other):
+            self.assertTrue((group / 'Alt Pictures').is_dir())
+        marker = other / 'Alt Pictures' / 'keep.txt'
+        marker.write_text('keep')
+        self.assertTrue(self.window.open_project(self.root))
+        self.assertEqual(marker.read_text(), 'keep')
+
+    def test_alt_picture_picker_hover_cycle_and_character_switch(self):
+        window = self.window
+        portrait = window.portrait
+        original = window.current.image
+        self.image('incoming.jpg')
+        source = self.folder / 'incoming.jpg'
+        before = source.read_bytes()
+        QTest.mouseMove(portrait, QPoint(portrait.width() - 20, 20))
+        APP.processEvents()
+        self.assertTrue(portrait.add_button.isVisible())
+        self.assertFalse(portrait.next_button.isVisible())
+        with patch('character_builder.app.QFileDialog.getOpenFileName', return_value=(str(source), '')):
+            QTest.mouseClick(portrait.add_button, Qt.MouseButton.LeftButton)
+        alternate = self.folder / 'Alt Pictures' / 'Alice01.jpg'
+        self.assertEqual(portrait.path, alternate)
+        self.assertEqual(source.read_bytes(), before)
+        QTest.mouseMove(portrait, QPoint(20, 20))
+        APP.processEvents()
+        self.assertTrue(portrait.next_button.isVisible())
+        QTest.mouseClick(portrait.next_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(portrait.path, original)
+        QTest.mouseClick(portrait.next_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(portrait.path, alternate)
+        with patch('character_builder.app.QFileDialog.getOpenFileName', return_value=('', '')):
+            window.add_alt_picture()
+        self.assertEqual(alternate_pictures(window.current), [alternate])
+        window.refresh()
+        self.assertEqual(portrait.path, alternate)
+        window.tree.setCurrentItem(window.tree.topLevelItem(1))
+        self.assertEqual(portrait.paths, [window.current.image])
+        window.tree.setCurrentItem(window.tree.topLevelItem(0))
+        self.assertEqual(portrait.paths, [original, alternate])
+        alternate.unlink()
+        window.refresh()
+        self.assertEqual(portrait.paths, [original])
 
     def test_character_text_metadata_autosaves_and_reloads(self):
         window = self.window
@@ -420,6 +557,33 @@ class WindowTests(ProjectFixture):
         self.assertIsNone(bob.parent())
         self.assertEqual(bob.child(0).text(0), 'Claire')
         self.assertIs(window.tree.currentItem(), bob)
+
+    def test_shared_parents_precede_child_and_remain_linked_after_reopening(self):
+        self.image('Claire.png')
+        window = self.window
+        window.refresh()
+        window.change_family('Bob', True, 'children')
+        window.open_linked_character(window.child_list.item(0))
+        bob = window.tree.currentItem()
+        window.editor.insertPlainText('Shared child story')
+        window.change_family('Claire', True, 'parents')
+        self.assertEqual([item.text(0) for item in window.tree_items()], ['Alice', 'Claire', 'Bob'])
+        self.assertEqual(window.tree.topLevelItemCount(), 2)
+        self.assertEqual(bob.parent().text(0), 'Claire')
+        self.assertIs(window.tree.currentItem(), bob)
+        self.assertTrue(window.editor.document().isUndoAvailable())
+        window.search.setText('bob')
+        self.assertTrue(all(not item.isHidden() for item in window.tree_items()))
+        window.search.clear()
+        window.open_linked_character(window.parent_list.item(0))
+        self.assertEqual(window.linked_list.item(0).text(), 'Claire')
+        reopened = MainWindow(self.root, settings=self.config)
+        try:
+            self.assertEqual([item.text(0) for item in reopened.tree_items()], ['Alice', 'Claire', 'Bob'])
+            self.assertEqual(reopened.linked_list.item(0).text(), 'Claire')
+        finally:
+            reopened.close()
+            reopened.deleteLater()
 
     def test_family_tree_multiple_parents_cycles_and_missing_names_keep_all_characters(self):
         self.image('Claire.png')
@@ -824,6 +988,40 @@ class WindowTests(ProjectFixture):
         image = QImage(str(self.folder / 'Alice.png'))
         self.assertTrue(image.save(str(group / 'Alice.png')))
         return group
+
+    def test_project_seeds_all_group_templates_and_preserves_them_on_refresh(self):
+        group = self.add_group()
+        contents = b'# Default template\n'
+        self.template_source.write_bytes(contents)
+        self.assertTrue(self.window.open_project(self.root))
+        self.assertEqual((group / 'Character Template.md').read_bytes(), contents)
+        local = b'# Retro template\n'
+        (group / 'Character Template.md').write_bytes(local)
+        self.template_source.write_bytes(b'# Changed default\n')
+        self.window.refresh()
+        self.assertEqual((group / 'Character Template.md').read_bytes(), local)
+        self.assertEqual((self.folder / 'Character Template.md').read_bytes(), b'')
+        self.window.group_combo.setCurrentIndex(1)
+        self.assertEqual((group / 'Notes/Alice.md').read_bytes(), local)
+
+    def test_refresh_seeds_new_image_notes_from_current_group_template(self):
+        contents = '# Group notes\n\n# Traits\n雪'.encode('utf-8')
+        (self.folder / 'Character Template.md').write_bytes(contents)
+        self.image('Claire.png')
+        self.window.refresh()
+        self.assertEqual((self.folder / 'Notes/Claire.md').read_bytes(), contents)
+        self.assertEqual((self.folder / 'Notes/Alice.md').read_bytes(), b'')
+
+    def test_watcher_uses_unselected_group_template_for_added_images(self):
+        group = self.add_group()
+        self.window.refresh()
+        self.assertIn(str(group), self.window.watcher.directories())
+        contents = b'# Retro notes\n'
+        (group / 'Character Template.md').write_bytes(contents)
+        QImage(str(self.folder / 'Alice.png')).save(str(group / 'Claire.png'))
+        QTest.qWait(600)
+        self.assertEqual((group / 'Notes/Claire.md').read_bytes(), contents)
+        self.assertEqual(self.window.group, self.folder)
 
     def test_group_switch_saves_isolates_notes_and_remembers_selection(self):
         group = self.add_group()

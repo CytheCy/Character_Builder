@@ -21,9 +21,10 @@ from PySide6.QtWidgets import (
 )
 
 from .project import (
-    Character, ProjectError, discover, discover_groups, read_birth_year, read_note,
+    Character, ProjectError, discover, discover_groups, ensure_group_template, read_birth_year, read_note,
     linked_character_order, read_linked, save_note, set_character_link, split_note_metadata, write_birth_year,
     read_metadata_text, write_metadata_text, read_relationship, set_character_relationship,
+    ensure_alt_pictures, alternate_pictures, add_alternate_picture, image_extensions,
 )
 from .style import markdown_theme, theme_palette, theme_stylesheet
 from .markdown_editor import MarkdownHighlighter, NoteEditor
@@ -362,6 +363,8 @@ class TitleBar(QFrame):
 
 
 class Portrait(QFrame):
+    addRequested = Signal()
+
     def __init__(self):
         super().__init__()
         self.setObjectName('portrait')
@@ -369,8 +372,59 @@ class Portrait(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.pixmap = QPixmap()
         self.message = 'Select a character to see their portrait'
+        self.paths = []
+        self.path = None
+        self.setMouseTracking(True)
+        self.add_button = QPushButton('+', self)
+        self.next_button = QPushButton(self)
+        chevron = QPixmap()
+        chevron.loadFromData(b'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>', 'SVG')
+        self.next_button.setIcon(QIcon(chevron))
+        self.next_button.setIconSize(QSize(24, 24))
+        for control, description in ((self.add_button, 'Add alternate picture'),
+                                     (self.next_button, 'Next picture')):
+            control.setFixedSize(32, 32)
+            control.setAccessibleName(description)
+            control.setToolTip(description)
+            control.setCursor(Qt.CursorShape.PointingHandCursor)
+            control.setStyleSheet('QPushButton { background: rgba(0, 0, 0, 160); color: white; '
+                                 'border: none; border-radius: 16px; font-size: 24px; }'
+                                 'QPushButton:hover { background: rgba(0, 0, 0, 210); }')
+            control.hide()
+        self.add_button.clicked.connect(self.addRequested.emit)
+        self.next_button.clicked.connect(self.next_picture)
+
+    def set_pictures(self, paths):
+        self.paths = paths
+        path = self.path if self.path in paths else next(iter(paths), None)
+        self.load(path)
+        self.update_controls()
+
+    def next_picture(self):
+        if self.paths:
+            self.load(self.paths[(self.paths.index(self.path) + 1) % len(self.paths)])
+
+    def update_controls(self):
+        hovered = self.underMouse() and bool(self.paths)
+        corner = self.add_button.geometry().adjusted(-12, -12, 12, 12)
+        self.add_button.setVisible(hovered and corner.contains(self.mapFromGlobal(QCursor.pos())))
+        self.next_button.setVisible(hovered and len(self.paths) > 1)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.update_controls()
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        self.update_controls()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.add_button.hide()
+        self.next_button.hide()
 
     def load(self, path: Path | None):
+        self.path = path
         self.pixmap = QPixmap()
         if path:
             reader = QImageReader(str(path))
@@ -390,6 +444,8 @@ class Portrait(QFrame):
         if not self.pixmap.isNull():
             height = round(max(1, self.width() - 2) * self.pixmap.height() / self.pixmap.width()) + 2
         self.setFixedHeight(height)
+        self.add_button.move(self.width() - 40, 8)
+        self.next_button.move(self.width() - 40, self.height() - 40)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -488,7 +544,7 @@ class MainWindow(QMainWindow):
         self.refresh_timer.setSingleShot(True)
         self.refresh_timer.setInterval(350)
         self.refresh_timer.timeout.connect(self.refresh)
-        self.watcher.directoryChanged.connect(lambda _: self.refresh_timer.start())
+        self.watcher.directoryChanged.connect(self.group_directory_changed)
         self._build_ui()
         self._shortcuts()
         geometry = self.settings.value('geometry')
@@ -637,6 +693,7 @@ class MainWindow(QMainWindow):
         panel_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         panel_layout.setContentsMargins(20, 26, 20, 20)
         self.portrait = Portrait()
+        self.portrait.addRequested.connect(self.add_alt_picture)
         panel_layout.addWidget(self.portrait)
         panel_layout.addSpacing(15)
         birth_year_label = label('Birth Year', 'sectionTitle')
@@ -790,6 +847,9 @@ class MainWindow(QMainWindow):
         try:
             folder = folder.expanduser().resolve()
             groups = discover_groups(folder)
+            for candidate in groups:
+                ensure_alt_pictures(candidate)
+                ensure_group_template(candidate)
             preferred = self.group if folder == self.project else Path(self.settings.value('group', ''))
             group = preferred if preferred in groups else next(iter(groups), None)
             characters = discover(group) if group else []
@@ -841,14 +901,25 @@ class MainWindow(QMainWindow):
         self.populate_tree()
         self.watch_project()
 
+    def group_directory_changed(self, path: str):
+        folder = Path(path)
+        if folder in self.groups and folder != self.group:
+            try:
+                discover(folder)
+            except (OSError, ProjectError) as error:
+                self.save_status.setText('Group unavailable')
+                self.save_status.setToolTip(str(error))
+        self.refresh_timer.start()
+
     def watch_project(self):
         paths = self.watcher.directories()
         if paths:
             self.watcher.removePaths(paths)
         if self.project and self.project.is_dir():
-            paths = [self.project]
+            paths = [self.project, *self.groups]
             if self.group:
-                paths.extend([self.group, self.group / 'Notes'])
+                paths.append(self.group / 'Notes')
+                paths.append(self.group / 'Alt Pictures')
             self.watcher.addPaths([str(path) for path in paths if path.is_dir()])
 
     def populate_tree(self):
@@ -882,6 +953,9 @@ class MainWindow(QMainWindow):
             return
         try:
             groups = discover_groups(self.project)
+            for candidate in groups:
+                ensure_alt_pictures(candidate)
+                ensure_group_template(candidate)
             group = self.group if self.group in groups else next(iter(groups), None)
             characters = discover(group) if group else []
         except (OSError, ProjectError) as error:
@@ -910,6 +984,34 @@ class MainWindow(QMainWindow):
         self.reorder_linked_tree()
         self.update_age()
         self.update_link_controls()
+        self.refresh_portrait()
+
+    def refresh_portrait(self):
+        try:
+            paths = [self.current.image, *alternate_pictures(self.current)] if self.current else []
+        except OSError as error:
+            self.save_status.setText('Alternate pictures unavailable')
+            self.save_status.setToolTip(str(error))
+            return
+        self.portrait.set_pictures(paths)
+
+    def add_alt_picture(self):
+        if not self.current:
+            return
+        character = self.current
+        filename, _ = QFileDialog.getOpenFileName(
+            self, f'Add alternate picture for {character.name}', str(character.image.parent),
+            'Images (' + ' '.join('*' + extension for extension in sorted(image_extensions())) + ')')
+        if not filename:
+            return
+        try:
+            destination = add_alternate_picture(character, Path(filename))
+        except (OSError, ProjectError) as error:
+            QMessageBox.warning(self, 'Could not add alternate picture', str(error))
+            return
+        if self.current == character:
+            self.refresh_portrait()
+            self.portrait.load(destination)
 
     def reorder_linked_tree(self):
         """Move existing rows so selection and the editor's undo history survive."""
@@ -936,22 +1038,44 @@ class MainWindow(QMainWindow):
                     if name in items and name != character.name:
                         parent, child = (character.name, name) if field == 'children' else (name, character.name)
                         children[parent].add(child)
-        # Keep one row per character, using the first parent in sidebar order.
-        # Skip edges that would create a cycle in imported family metadata.
+        # Co-parents share a level and precede all of their shared children.
+        # Use groups to keep a character's row unique, including blended families.
+        groups = {name: name for name in items}
+
+        def group(name):
+            while groups[name] != name:
+                name = groups[name]
+            return name
+
+        child_parents = {name: [] for name in items}
+        for character in ordered:
+            for child in children[character.name]:
+                child_parents[child].append(character.name)
+        for names in child_parents.values():
+            for name in names[1:]:
+                groups[group(name)] = group(names[0])
+        members = {}
+        for character in ordered:
+            members.setdefault(group(character.name), []).append(character.name)
         parents = {}
-        for character in ordered:
-            for child in sorted(children[character.name]):
-                ancestor = character.name
-                while ancestor in parents and ancestor != child:
+        for child, names in child_parents.items():
+            child_group = group(child)
+            for name in names:
+                parent_group = group(name)
+                ancestor = parent_group
+                while ancestor in parents and ancestor != child_group:
                     ancestor = parents[ancestor]
-                if child not in parents and ancestor != child:
-                    parents[child] = character.name
-        for character in ordered:
-            item = items[character.name]
-            if character.name in parents:
-                items[parents[character.name]].addChild(item)
-            else:
-                self.tree.addTopLevelItem(item)
+                # Ignore cyclic imported relationships without dropping rows.
+                if child_group not in parents and ancestor != child_group:
+                    parents[child_group] = parent_group
+        self.tree_families = {name: names for names in members.values() for name in names}
+        for family, names in members.items():
+            container = items[members[parents[family]][-1]] if family in parents else None
+            for name in names:
+                if container is None:
+                    self.tree.addTopLevelItem(items[name])
+                else:
+                    container.addChild(items[name])
         self.tree.expandAll()
         self.tree.setCurrentItem(selected)
         self.tree.blockSignals(False)
@@ -1063,6 +1187,7 @@ class MainWindow(QMainWindow):
         self.save_status.setText('✓ All changes saved')
         self.save_status.setToolTip('')
         self.update_family_controls()
+        self.update_link_controls()
         self.reorder_linked_tree()
 
     def show_link_menu(self, position):
@@ -1119,17 +1244,25 @@ class MainWindow(QMainWindow):
         return tuple(result)
 
     def filter_tree(self, text: str):
-        visible = 0
-        for item in reversed(list(self.tree_items())):
-            character = item.data(0, Qt.ItemDataRole.UserRole)
-            matched = text.casefold() in character.name.casefold()
-            descendant_visible = any(not item.child(i).isHidden() for i in range(item.childCount()))
-            hidden = not (matched or descendant_visible)
-            item.setHidden(hidden)
-            if text and descendant_visible:
+        items = {item.data(0, Qt.ItemDataRole.UserRole).name: item for item in self.tree_items()}
+        matches = {name for name in items if text.casefold() in name.casefold()}
+        visible = set()
+        pending = list(matches)
+        families = getattr(self, 'tree_families', {})
+        while pending:
+            name = pending.pop()
+            if name in visible:
+                continue
+            visible.add(name)
+            pending.extend(member for member in families.get(name, []) if member not in visible)
+            parent = items[name].parent()
+            if parent:
+                pending.append(parent.data(0, Qt.ItemDataRole.UserRole).name)
+        for name, item in items.items():
+            item.setHidden(name not in visible)
+            if text and name in visible:
                 item.setExpanded(True)
-            visible += matched
-        self.no_matches.setVisible(bool(text) and not visible)
+        self.no_matches.setVisible(bool(text) and not matches)
 
     def select_item(self, item, previous):
         if not item:
@@ -1148,6 +1281,7 @@ class MainWindow(QMainWindow):
             self.tree.setCurrentItem(previous)
             self.tree.blockSignals(False)
             return
+        changed_character = self.current != character
         self.current = character
         self.original = original
         self.loading = True
@@ -1167,7 +1301,9 @@ class MainWindow(QMainWindow):
         self.subtitle.hide()
         self.save_status.setText('✓ All changes saved')
         self.save_status.setToolTip('')
-        self.portrait.load(character.image)
+        if changed_character:
+            self.portrait.path = None
+        self.refresh_portrait()
         self._enable_notes(True)
         self.update_link_controls()
         self.setWindowTitle(f'{character.name} — {self.group.name} — Character Builder')
@@ -1184,7 +1320,7 @@ class MainWindow(QMainWindow):
         self.editor.clear()
         self.loading = False
         self.dirty = False
-        self.portrait.load(None)
+        self.portrait.set_pictures([])
         self._enable_notes(False)
         self.update_link_controls()
         self.save_status.setText('Ready')
