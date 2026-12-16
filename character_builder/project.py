@@ -11,6 +11,7 @@ from PySide6.QtGui import QImageReader
 
 TEMPLATE_SOURCE = Path('/home/cport/MEGA/Character/Nursery/Character Template.md')
 TEMPLATE_NAME = 'Character Template.md'
+PORTRAIT_SOURCE = Path('/home/cport/MEGA/Character/Nursery/Blenda_NoGM.jpg')
 ALT_PICTURES = 'Alt Pictures'
 
 
@@ -31,6 +32,36 @@ class Character:
 def image_extensions() -> set[str]:
     return {'.' + bytes(f).decode().lower() for f in QImageReader.supportedImageFormats()} - {
         '.pdf', '.svg', '.svgz'}
+
+
+def create_character(folder: Path, name: str) -> Path:
+    """Copy the starter portrait into a group without replacing any existing file."""
+    name = name.strip()
+    if (not name or name in ('.', '..') or name.startswith('.') or
+            any(char in name for char in ('/', '\\', '\0', '\n', '\r'))):
+        raise ProjectError('Enter a character name without slashes, line breaks, or a leading dot.')
+    if not folder.is_dir():
+        raise ProjectError(f'The group folder does not exist:\n{folder}')
+    destination = folder / f'{name}.jpg'
+    formats = image_extensions()
+    if any(path.stem.casefold() == name.casefold() and
+           (path.suffix.lower() in formats or path.suffix.lower() == '.jpg')
+           for path in folder.iterdir()):
+        raise ProjectError(f'A character named "{name}" already exists in this group.')
+    if destination.exists() or destination.is_symlink():
+        raise ProjectError(f'The file already exists:\n{destination}')
+    try:
+        with PORTRAIT_SOURCE.open('rb') as original, destination.open('xb') as output:
+            try:
+                shutil.copyfileobj(original, output)
+            except OSError:
+                destination.unlink()
+                raise
+    except FileExistsError as error:
+        raise ProjectError(f'The file already exists:\n{destination}') from error
+    except OSError as error:
+        raise ProjectError(f'Could not create the character image:\n{error}') from error
+    return destination
 
 
 def ensure_alt_pictures(folder: Path) -> Path:

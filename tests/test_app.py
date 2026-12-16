@@ -9,15 +9,15 @@ from unittest.mock import patch
 from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtGui import QColor, QImage, QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QMenu, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QMessageBox
 
-from character_builder.app import MainWindow, SettingsDialog
+from character_builder.app import MainWindow, NewCharacterDialog, SettingsDialog
 from character_builder.project import (
     ProjectError, discover, discover_groups, read_birth_year, read_note, save_note,
     linked_character_order, read_linked, set_character_link, split_note_metadata,
     read_metadata_text, write_birth_year, write_linked, read_relationship,
     write_relationship, set_character_relationship,
-    alternate_pictures, add_alternate_picture,
+    alternate_pictures, add_alternate_picture, create_character,
 )
 from character_builder.style import STYLE
 
@@ -44,6 +44,22 @@ class ProjectFixture(unittest.TestCase):
 
 
 class ProjectTests(ProjectFixture):
+    def test_create_character_copies_portrait_and_preserves_existing_files(self):
+        source = self.folder / 'starter.jpg'
+        self.image('starter.jpg')
+        self.image('Alice.png')
+        original = source.read_bytes()
+        with patch('character_builder.project.PORTRAIT_SOURCE', source):
+            created = create_character(self.folder, '  Zoë  ')
+            self.assertEqual(created, self.folder / 'Zoë.jpg')
+            self.assertEqual(created.read_bytes(), original)
+            for name in ('Alice', 'alice', 'Zoë', '../other', '.hidden', ''):
+                with self.subTest(name=name), self.assertRaises(ProjectError):
+                    create_character(self.folder, name)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(sorted(path.name for path in self.folder.iterdir()),
+                         ['Alice.png', 'Zoë.jpg', 'default-template.md', 'starter.jpg'])
+
     def test_alternate_import_numbers_across_formats_and_preserves_sources(self):
         self.image('Mary.jpg')
         self.image('source.png')
@@ -303,6 +319,24 @@ class WindowTests(ProjectFixture):
         self.window.close()
         self.window.deleteLater()
         APP.processEvents()
+
+    def test_new_character_button_creates_and_selects_character(self):
+        self.image('starter.jpg')
+        source = self.folder / 'starter.jpg'
+        before = source.read_bytes()
+
+        def enter_name(dialog):
+            self.assertIsInstance(dialog, NewCharacterDialog)
+            dialog.name.setText('Clara')
+            return QDialog.DialogCode.Accepted
+
+        with patch('character_builder.project.PORTRAIT_SOURCE', source), \
+                patch.object(NewCharacterDialog, 'exec', enter_name):
+            self.window.new_character_button.click()
+        self.assertEqual((self.folder / 'Clara.jpg').read_bytes(), before)
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(self.window.current.name, 'Clara')
+        self.assertTrue((self.folder / 'Notes' / 'Clara.md').exists())
 
     def test_open_project_creates_alt_folders_in_every_group(self):
         other = self.root / 'Other'

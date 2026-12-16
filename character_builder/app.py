@@ -24,7 +24,7 @@ from .project import (
     Character, ProjectError, discover, discover_groups, ensure_group_template, read_birth_year, read_note,
     linked_character_order, read_linked, save_note, set_character_link, split_note_metadata, write_birth_year,
     read_metadata_text, write_metadata_text, read_relationship, set_character_relationship,
-    ensure_alt_pictures, alternate_pictures, add_alternate_picture, image_extensions,
+    ensure_alt_pictures, alternate_pictures, add_alternate_picture, create_character, image_extensions,
 )
 from .style import markdown_theme, theme_palette, theme_stylesheet
 from .markdown_editor import MarkdownHighlighter, NoteEditor
@@ -520,6 +520,33 @@ class SettingsDialog(QDialog):
             self.folder.setText(folder)
 
 
+class NewCharacterDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle('New character')
+        self.setMinimumWidth(360)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(14)
+        name_label = label('Character name', 'sectionTitle')
+        self.name = QLineEdit()
+        self.name.setAccessibleName('Character name')
+        self.name.setPlaceholderText('Enter a name…')
+        name_label.setBuddy(self.name)
+        layout.addWidget(name_label)
+        layout.addWidget(self.name)
+        actions = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Ok)
+        create = actions.button(QDialogButtonBox.StandardButton.Ok)
+        create.setText('Create')
+        create.setObjectName('primary')
+        create.setEnabled(False)
+        self.name.textChanged.connect(lambda value: create.setEnabled(bool(value.strip())))
+        actions.accepted.connect(self.accept)
+        actions.rejected.connect(self.reject)
+        layout.addWidget(actions)
+        self.name.setFocus()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, project: Path | None = None, settings: QSettings | None = None):
         super().__init__()
@@ -629,12 +656,16 @@ class MainWindow(QMainWindow):
         self.open_folder = icon_button('folder-open', 'Open folder', self.reveal_project,
                                        'Open folder in your file manager')
         self.open_folder.setEnabled(False)
+        self.new_character_button = icon_button('plus', 'New character', self.show_new_character,
+                                                'Create a character in the open group')
+        self.new_character_button.setEnabled(False)
         year = self.settings.value('current_year', date.today().year, type=int)
         self.year_button = YearButton(year, self)
         self.year_button.yearChanged.connect(self.set_current_year)
         for action in (self.refresh_button, self.settings_button, self.open_folder, self.year_button):
             sidebar_actions.addWidget(action)
         sidebar_actions.addStretch()
+        sidebar_actions.addWidget(self.new_character_button)
         left.addLayout(sidebar_actions)
         self.outer_split.addWidget(sidebar)
 
@@ -890,6 +921,7 @@ class MainWindow(QMainWindow):
 
     def load_group(self, group: Path | None, characters: list[Character]):
         self.group = group
+        self.new_character_button.setEnabled(group is not None)
         self.characters = characters
         self.image_signature = self._image_signature(characters)
         self.clear_character()
@@ -1386,6 +1418,23 @@ class MainWindow(QMainWindow):
                 folder = Path(dialog.folder.text().strip()).expanduser().resolve()
                 if folder != self.project:
                     self.open_project(folder)
+
+    def show_new_character(self):
+        if not self.group:
+            return
+        dialog = NewCharacterDialog(self)
+        while dialog.exec() == QDialog.DialogCode.Accepted:
+            try:
+                created = create_character(self.group, dialog.name.text())
+            except (OSError, ProjectError) as error:
+                QMessageBox.warning(dialog, 'Cannot create character', str(error))
+                continue
+            self.refresh()
+            for item in self.tree_items():
+                if item.data(0, Qt.ItemDataRole.UserRole).image == created:
+                    self.tree.setCurrentItem(item)
+                    break
+            return
 
     def set_theme(self, theme: str):
         self.theme = theme if theme in ('light', 'dark') else 'light'
