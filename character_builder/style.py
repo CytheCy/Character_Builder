@@ -16,7 +16,7 @@ QLineEdit, QPlainTextEdit { background: #fff; border: 1px solid #d9dfd6; border-
 QFrame#sidebar QLineEdit { background: #2b3934; border: 1px solid #415148; color: #eef3eb; selection-background-color: #526747; }
 QLineEdit:focus, QPlainTextEdit:focus { border: 1px solid #8ca779; }
 QTreeWidget { background: transparent; border: none; outline: 0; color: #c8d4cb; }
-QTreeWidget::item { height: 50px; border-radius: 8px; margin: 3px 0; padding-left: 9px; }
+QTreeWidget::item { height: 50px; border-radius: 8px; margin: 3px 0; padding-left: 9px; padding-right: 40px; }
 QTreeWidget::item:hover { background: #2c3c34; }
 QTreeWidget::item:selected { background: #d8e7c5; color: #213329; }
 QTreeWidget::branch { background: transparent; }
@@ -46,9 +46,9 @@ QFrame#sidebar QPushButton { text-align: left; color: #e0e9df; background: #2b3c
 QFrame#sidebar QPushButton:hover { background: #3b5140; }
 QFrame#sidebar QPushButton#sidebarAction { padding: 0; text-align: center; }
 QFrame#sidebar QPushButton#sidebarAction:focus { border-color: #a1bf8c; }
-QFrame#sidebar QPushButton#editCharacterName { padding: 0; border: none; background: transparent; color: #213329; }
+QFrame#sidebar QPushButton#editCharacterName { padding: 0; border: none; background: transparent; }
 QFrame#sidebar QPushButton#editCharacterName:hover { background: #bdd5a8; }
-QFrame#card { background: #fff; border: 1px solid #e0e3da; border-radius: 12px; }
+QFrame#card { background: #fff; border: none; border-radius: 0; }
 QFrame#linkedBox, QFrame#parentsBox, QFrame#childrenBox { border: 1px solid #dfe3d7; border-radius: 8px; }
 QPushButton#showParentButton { padding: 0; }
 QPushButton#linkPickerButton { padding: 0; font-size: 22px; }
@@ -96,7 +96,7 @@ QPushButton#closeAction:hover { background: #8b3b40; }
 QPushButton#closeAction:pressed { background: #a3494e; }
 QPushButton#primary { background: #d8e7c5; color: #213329; border-color: #d8e7c5; }
 QPushButton#primary:hover { background: #e7f1da; }
-QFrame#card { background: #212f27; border-color: #3a4a3c; }
+QFrame#card { background: #212f27; }
 QFrame#linkedBox, QFrame#parentsBox, QFrame#childrenBox { border-color: #3a4a3c; }
 QFrame#portrait { background: #1e2c24; border-color: #3a4a3c; }
 QWidget#rightPanelContent { background: #1e2c24; }

@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
     QAbstractItemView, QLabel, QLineEdit, QListView, QListWidget, QMainWindow, QMenu, QMessageBox, QPushButton,
     QPlainTextEdit, QScrollArea, QSizePolicy, QSplitter, QTreeWidget,
-    QTreeWidgetItem, QVBoxLayout, QWidget, QHeaderView,
+    QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .project import (
@@ -648,15 +648,21 @@ class MainWindow(QMainWindow):
         self.search.textChanged.connect(self.filter_tree)
         left.addWidget(self.search)
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(2)
         self.tree.setHeaderHidden(True)
-        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.tree.setRootIsDecorated(False)
         self.tree.setIndentation(10)
         self.tree.setIconSize(QSize(34, 34))
         self.tree.setAccessibleName('Character tree')
         self.tree.currentItemChanged.connect(self.select_item)
+        self.tree.viewport().installEventFilter(self)
+        self.tree.verticalScrollBar().valueChanged.connect(self.position_edit_button)
+        self.edit_character_button = icon_button('pencil', 'Edit character name',
+                                                 self.show_rename_character, 'Edit character name')
+        self.edit_character_button.setParent(self.tree.viewport())
+        self.edit_character_button.setObjectName('editCharacterName')
+        self.edit_character_button.setFixedSize(28, 28)
+        self.edit_character_button.setIconSize(QSize(18, 18))
+        self.edit_character_button.hide()
         left.addWidget(self.tree, 1)
         self.no_matches = label('No matching characters.', 'muted')
         self.no_matches.hide()
@@ -685,14 +691,19 @@ class MainWindow(QMainWindow):
 
         content = QWidget()
         main = QVBoxLayout(content)
-        main.setContentsMargins(34, 26, 34, 12)
+        main.setContentsMargins(0, 26, 0, 12)
         main.setSpacing(15)
 
+        heading = QWidget()
+        heading_layout = QVBoxLayout(heading)
+        heading_layout.setContentsMargins(34, 0, 34, 0)
+        heading_layout.setSpacing(15)
         self.subtitle = label('Choose a project in Settings to begin.', 'muted')
-        main.addWidget(self.subtitle)
+        heading_layout.addWidget(self.subtitle)
         self.title = label('Every character has a story.', 'title')
         self.title.setWordWrap(True)
-        main.addWidget(self.title)
+        heading_layout.addWidget(self.title)
+        main.addWidget(heading)
 
         notes_card = QFrame()
         self.notes_card = notes_card
@@ -974,7 +985,7 @@ class MainWindow(QMainWindow):
         self.tree.clear()
         selected_item = None
         for character in linked_character_order(self.characters):
-            item = QTreeWidgetItem([character.name, ''])
+            item = QTreeWidgetItem([character.name])
             item.setIcon(0, thumbnail(character.image))
             item.setData(0, Qt.ItemDataRole.UserRole, character)
             item.setToolTip(0, character.image.name)
@@ -1126,6 +1137,7 @@ class MainWindow(QMainWindow):
         self.tree.setCurrentItem(selected)
         self.tree.blockSignals(False)
         self.filter_tree(self.search.text())
+        self.position_edit_button()
 
     def tree_items(self):
         """Walk every character row, including nested descendants."""
@@ -1309,6 +1321,28 @@ class MainWindow(QMainWindow):
             if text and name in visible:
                 item.setExpanded(True)
         self.no_matches.setVisible(bool(text) and not matches)
+        self.position_edit_button()
+
+    def eventFilter(self, watched, event):
+        if watched is self.tree.viewport() and event.type() == QEvent.Type.Resize:
+            QTimer.singleShot(0, self.position_edit_button)
+        return super().eventFilter(watched, event)
+
+    def position_edit_button(self):
+        item = self.tree.currentItem()
+        if not item or item.isHidden() or not self.current:
+            self.edit_character_button.hide()
+            return
+        row = self.tree.visualItemRect(item)
+        viewport = self.tree.viewport().rect()
+        if row.isEmpty() or not row.intersects(viewport):
+            self.edit_character_button.hide()
+            return
+        button = self.edit_character_button
+        button.move(min(row.right(), viewport.right()) - button.width() - 7,
+                    row.center().y() - button.height() // 2)
+        button.show()
+        button.raise_()
 
     def select_item(self, item, previous):
         if not item:
@@ -1353,15 +1387,7 @@ class MainWindow(QMainWindow):
         self._enable_notes(True)
         self.update_link_controls()
         self.setWindowTitle(f'{character.name} — {self.group.name} — Character Builder')
-        if previous and previous != item:
-            self.tree.removeItemWidget(previous, 1)
-        self.tree.removeItemWidget(item, 1)
-        edit = icon_button('pencil', 'Edit character name', self.show_rename_character,
-                           'Edit character name')
-        edit.setObjectName('editCharacterName')
-        edit.setFixedSize(28, 28)
-        edit.setIconSize(QSize(18, 18))
-        self.tree.setItemWidget(item, 1, edit)
+        self.position_edit_button()
 
     def show_rename_character(self):
         if not self.current or not self.save_current():
@@ -1379,6 +1405,7 @@ class MainWindow(QMainWindow):
 
     def clear_character(self):
         self.current = None
+        self.edit_character_button.hide()
         self.title.setText('Every character has a story.')
         self.subtitle.show()
         self.loading = True

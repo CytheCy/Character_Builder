@@ -387,9 +387,14 @@ class WindowTests(ProjectFixture):
 
     def test_selected_character_edit_icon_renames_and_stays_selected(self):
         item = self.window.tree.currentItem()
-        edit = self.window.tree.itemWidget(item, 1)
+        edit = self.window.edit_character_button
         self.assertEqual(edit.accessibleName(), 'Edit character name')
         self.assertFalse(edit.icon().isNull())
+        self.assertIs(edit.parent(), self.window.tree.viewport())
+        self.assertTrue(edit.isVisible())
+        row = self.window.tree.visualItemRect(item)
+        self.assertTrue(row.contains(edit.geometry()))
+        self.assertLessEqual(row.right() - edit.geometry().right(), 10)
 
         def enter_name(dialog):
             self.assertIsInstance(dialog, RenameCharacterDialog)
