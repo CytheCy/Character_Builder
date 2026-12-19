@@ -17,14 +17,15 @@ from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
     QAbstractItemView, QLabel, QLineEdit, QListView, QListWidget, QMainWindow, QMenu, QMessageBox, QPushButton,
     QPlainTextEdit, QScrollArea, QSizePolicy, QSplitter, QTreeWidget,
-    QTreeWidgetItem, QVBoxLayout, QWidget,
+    QTreeWidgetItem, QVBoxLayout, QWidget, QHeaderView,
 )
 
 from .project import (
     Character, ProjectError, discover, discover_groups, ensure_group_template, read_birth_year, read_note,
     linked_character_order, read_linked, save_note, set_character_link, split_note_metadata, write_birth_year,
     read_metadata_text, write_metadata_text, read_relationship, set_character_relationship,
-    ensure_alt_pictures, alternate_pictures, add_alternate_picture, create_character, image_extensions,
+    ensure_alt_pictures, alternate_pictures, add_alternate_picture, create_character, rename_character,
+    image_extensions,
 )
 from .style import markdown_theme, theme_palette, theme_stylesheet
 from .markdown_editor import MarkdownHighlighter, NoteEditor
@@ -547,6 +548,16 @@ class NewCharacterDialog(QDialog):
         self.name.setFocus()
 
 
+class RenameCharacterDialog(NewCharacterDialog):
+    def __init__(self, parent, character: Character):
+        super().__init__(parent)
+        self.setWindowTitle('Edit character name')
+        self.name.setText(character.name)
+        self.name.selectAll()
+        self.name.setFocus()
+        self.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).setText('Save name')
+
+
 class MainWindow(QMainWindow):
     def __init__(self, project: Path | None = None, settings: QSettings | None = None):
         super().__init__()
@@ -637,7 +648,10 @@ class MainWindow(QMainWindow):
         self.search.textChanged.connect(self.filter_tree)
         left.addWidget(self.search)
         self.tree = QTreeWidget()
+        self.tree.setColumnCount(2)
         self.tree.setHeaderHidden(True)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.tree.setRootIsDecorated(False)
         self.tree.setIndentation(10)
         self.tree.setIconSize(QSize(34, 34))
@@ -960,7 +974,7 @@ class MainWindow(QMainWindow):
         self.tree.clear()
         selected_item = None
         for character in linked_character_order(self.characters):
-            item = QTreeWidgetItem([character.name])
+            item = QTreeWidgetItem([character.name, ''])
             item.setIcon(0, thumbnail(character.image))
             item.setData(0, Qt.ItemDataRole.UserRole, character)
             item.setToolTip(0, character.image.name)
@@ -1339,6 +1353,29 @@ class MainWindow(QMainWindow):
         self._enable_notes(True)
         self.update_link_controls()
         self.setWindowTitle(f'{character.name} — {self.group.name} — Character Builder')
+        if previous and previous != item:
+            self.tree.removeItemWidget(previous, 1)
+        self.tree.removeItemWidget(item, 1)
+        edit = icon_button('pencil', 'Edit character name', self.show_rename_character,
+                           'Edit character name')
+        edit.setObjectName('editCharacterName')
+        edit.setFixedSize(28, 28)
+        edit.setIconSize(QSize(18, 18))
+        self.tree.setItemWidget(item, 1, edit)
+
+    def show_rename_character(self):
+        if not self.current or not self.save_current():
+            return
+        dialog = RenameCharacterDialog(self, self.current)
+        while dialog.exec() == QDialog.DialogCode.Accepted:
+            try:
+                renamed = rename_character(self.current, dialog.name.text())
+            except (OSError, UnicodeError, ProjectError) as error:
+                QMessageBox.warning(dialog, 'Cannot rename character', str(error))
+                continue
+            self.current = renamed
+            self.refresh()
+            return
 
     def clear_character(self):
         self.current = None

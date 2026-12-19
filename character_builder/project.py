@@ -64,6 +64,69 @@ def create_character(folder: Path, name: str) -> Path:
     return destination
 
 
+def rename_character(character: Character, new_name: str) -> Character:
+    """Rename a portrait, note, alternate portraits, and metadata references together."""
+    new_name = new_name.strip()
+    if (not new_name or new_name in ('.', '..') or new_name.startswith('.') or
+            any(char in new_name for char in ('/', '\\', '\0', '\n', '\r'))):
+        raise ProjectError('Enter a character name without slashes, line breaks, or a leading dot.')
+    if new_name == character.name:
+        return character
+    folder = character.image.parent
+    if not character.image.is_file() or not character.note.is_file():
+        raise ProjectError('The character portrait or note is missing. Refresh and try again.')
+    formats = image_extensions()
+    if any(path != character.image and path.stem.casefold() == new_name.casefold() and
+           path.suffix.lower() in formats for path in folder.iterdir()):
+        raise ProjectError(f'A character named "{new_name}" already exists in this group.')
+    renamed = Character(character.image.with_name(new_name + character.image.suffix),
+                        character.note.with_name(new_name + character.note.suffix))
+    moves = [(character.image, renamed.image), (character.note, renamed.note)]
+    moves.extend((path, path.with_name(new_name + path.name[len(character.name):]))
+                 for path in alternate_pictures(character))
+    for source, target in moves:
+        if target != source and (target.exists() or target.is_symlink()):
+            raise ProjectError(f'The file already exists:\n{target}')
+    updates = []
+    for note in character.note.parent.glob('*.md'):
+        original = note.read_bytes()
+        text = original.decode('utf-8')
+        metadata, body = split_note_metadata(text)
+        changed = metadata
+        for field in ('linked', 'parents', 'children'):
+            names = read_relationship(changed, field)
+            if character.name in names:
+                changed = write_relationship(changed, field,
+                                             [new_name if name == character.name else name for name in names])
+        if changed != metadata:
+            updates.append((note, changed + body, original))
+    moved = []
+    written = []
+    try:
+        for source, target in moves:
+            source.rename(target)
+            moved.append((source, target))
+        for path, text, original in updates:
+            actual = renamed.note if path == character.note else path
+            after = save_note(actual, text, original)
+            written.append((actual, original, after))
+    except (OSError, ProjectError) as error:
+        failures = []
+        for path, original, after in reversed(written):
+            try:
+                save_note(path, original.decode('utf-8'), after)
+            except (OSError, ProjectError) as rollback_error:
+                failures.append(str(rollback_error))
+        for source, target in reversed(moved):
+            try:
+                target.rename(source)
+            except OSError as rollback_error:
+                failures.append(str(rollback_error))
+        detail = f'\nCould not restore all files: {"; ".join(failures)}' if failures else ''
+        raise ProjectError(f'Could not rename character: {error}{detail}') from error
+    return renamed
+
+
 def ensure_alt_pictures(folder: Path) -> Path:
     destination = folder / ALT_PICTURES
     destination.mkdir(exist_ok=True)

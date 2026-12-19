@@ -46,6 +46,8 @@ QFrame#sidebar QPushButton { text-align: left; color: #e0e9df; background: #2b3c
 QFrame#sidebar QPushButton:hover { background: #3b5140; }
 QFrame#sidebar QPushButton#sidebarAction { padding: 0; text-align: center; }
 QFrame#sidebar QPushButton#sidebarAction:focus { border-color: #a1bf8c; }
+QFrame#sidebar QPushButton#editCharacterName { padding: 0; border: none; background: transparent; color: #213329; }
+QFrame#sidebar QPushButton#editCharacterName:hover { background: #bdd5a8; }
 QFrame#card { background: #fff; border: 1px solid #e0e3da; border-radius: 12px; }
 QFrame#linkedBox, QFrame#parentsBox, QFrame#childrenBox { border: 1px solid #dfe3d7; border-radius: 8px; }
 QPushButton#showParentButton { padding: 0; }

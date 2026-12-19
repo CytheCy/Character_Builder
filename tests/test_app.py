@@ -11,13 +11,13 @@ from PySide6.QtGui import QColor, QImage, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QMessageBox
 
-from character_builder.app import MainWindow, NewCharacterDialog, SettingsDialog
+from character_builder.app import MainWindow, NewCharacterDialog, RenameCharacterDialog, SettingsDialog
 from character_builder.project import (
     ProjectError, discover, discover_groups, read_birth_year, read_note, save_note,
     linked_character_order, read_linked, set_character_link, split_note_metadata,
     read_metadata_text, write_birth_year, write_linked, read_relationship,
     write_relationship, set_character_relationship,
-    alternate_pictures, add_alternate_picture, create_character,
+    alternate_pictures, add_alternate_picture, create_character, rename_character,
 )
 from character_builder.style import STYLE
 
@@ -44,6 +44,53 @@ class ProjectFixture(unittest.TestCase):
 
 
 class ProjectTests(ProjectFixture):
+    def test_rename_moves_character_files_and_updates_relationships(self):
+        self.image('Alice.png')
+        self.image('Bob.png')
+        alice, bob = discover(self.folder)
+        alice.note.write_text('---\nlinked: ["Bob"]\nchildren: ["Bob"]\n---\nAlice body')
+        bob.note.write_text('---\nlinked: ["Alice"]\nparents: ["Alice"]\n---\nBob body')
+        alt = self.folder / 'Alt Pictures' / 'Alice01.png'
+        alt.write_bytes(alice.image.read_bytes())
+        renamed = rename_character(alice, 'Zoë')
+        self.assertEqual(renamed.name, 'Zoë')
+        self.assertFalse(alice.image.exists())
+        self.assertFalse(alice.note.exists())
+        self.assertTrue((self.folder / 'Alt Pictures' / 'Zoë01.png').exists())
+        self.assertIn('Alice body', renamed.note.read_text())
+        self.assertIn('"Zoë"', bob.note.read_text())
+        self.assertNotIn('"Alice"', bob.note.read_text())
+        self.assertEqual([c.name for c in discover(self.folder)], ['Bob', 'Zoë'])
+
+    def test_rename_collision_preserves_files(self):
+        self.image('Alice.png')
+        self.image('Bob.png')
+        alice, bob = discover(self.folder)
+        original = alice.image.read_bytes()
+        with self.assertRaises(ProjectError):
+            rename_character(alice, 'bob')
+        (self.folder / 'Alt Pictures' / 'Clara01.png').write_bytes(b'existing')
+        (self.folder / 'Alt Pictures' / 'Alice01.png').write_bytes(b'alternate')
+        with self.assertRaises(ProjectError):
+            rename_character(alice, 'Clara')
+        self.assertEqual(alice.image.read_bytes(), original)
+        self.assertTrue(alice.note.exists())
+        self.assertTrue(bob.note.exists())
+
+    def test_rename_restores_files_if_note_update_fails(self):
+        self.image('Alice.png')
+        self.image('Bob.png')
+        alice, bob = discover(self.folder)
+        bob.note.write_text('---\nlinked: ["Alice"]\n---\n')
+        original = bob.note.read_bytes()
+        with patch('character_builder.project.save_note', side_effect=ProjectError('Disk full')):
+            with self.assertRaises(ProjectError):
+                rename_character(alice, 'Clara')
+        self.assertTrue(alice.image.exists())
+        self.assertTrue(alice.note.exists())
+        self.assertFalse((self.folder / 'Clara.png').exists())
+        self.assertEqual(bob.note.read_bytes(), original)
+
     def test_create_character_copies_portrait_and_preserves_existing_files(self):
         source = self.folder / 'starter.jpg'
         self.image('starter.jpg')
@@ -337,6 +384,25 @@ class WindowTests(ProjectFixture):
         self.assertEqual(source.read_bytes(), before)
         self.assertEqual(self.window.current.name, 'Clara')
         self.assertTrue((self.folder / 'Notes' / 'Clara.md').exists())
+
+    def test_selected_character_edit_icon_renames_and_stays_selected(self):
+        item = self.window.tree.currentItem()
+        edit = self.window.tree.itemWidget(item, 1)
+        self.assertEqual(edit.accessibleName(), 'Edit character name')
+        self.assertFalse(edit.icon().isNull())
+
+        def enter_name(dialog):
+            self.assertIsInstance(dialog, RenameCharacterDialog)
+            dialog.name.setText('Clara')
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(RenameCharacterDialog, 'exec', enter_name):
+            edit.click()
+        self.assertEqual(self.window.current.name, 'Clara')
+        self.assertEqual(self.window.title.text(), 'Clara')
+        self.assertEqual(self.window.tree.currentItem().data(0, Qt.ItemDataRole.UserRole).name, 'Clara')
+        self.assertTrue((self.folder / 'Clara.png').exists())
+        self.assertTrue((self.folder / 'Notes/Clara.md').exists())
 
     def test_open_project_creates_alt_folders_in_every_group(self):
         other = self.root / 'Other'
